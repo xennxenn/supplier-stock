@@ -56,6 +56,8 @@ export const employeesCol = collection(db, "employees");
 export const customTxCol = collection(db, "customTransactions");
 export const purchaseOrdersCol = collection(db, "purchaseOrders");
 export const appSettingsCol = collection(db, "appSettings");
+export const emailAlertSchedulesCol = collection(db, "emailAlertSchedules");
+export const emailAlertLogsCol = collection(db, "emailAlertLogs");
 
 export enum OperationType {
   CREATE = "create",

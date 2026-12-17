@@ -1,4 +1,12 @@
-import type { SheetsSyncData, Transaction, Employee, BackupEntry } from "./types";
+import type {
+  SheetsSyncData,
+  Transaction,
+  Employee,
+  BackupEntry,
+  EmailAlertSchedule,
+  EmailAlertLog,
+  EmailSenderStatus,
+} from "./types";
 import Papa from "papaparse";
 import { parseFlexibleDate } from "./utils/exportUtils";
 import {
@@ -365,4 +373,158 @@ export async function deleteBackupOnline(id: string): Promise<boolean> {
     console.warn("Failed to delete backup from server:", err);
     return false;
   }
+}
+
+// ---------------- Automated Email Alerts API ----------------
+
+function buildEmployeeHeaders(user: Employee): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    "x-employee-id": user.id,
+    "x-employee-username": user.username || user.employeeCode || user.id,
+  };
+}
+
+export async function fetchEmailSenderStatus(): Promise<EmailSenderStatus | null> {
+  try {
+    const res = await fetch("/api/email-alerts/status");
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.success ? (data.status as EmailSenderStatus) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchEmailAlertSchedules(
+  user: Employee
+): Promise<EmailAlertSchedule[]> {
+  const res = await fetch("/api/email-alerts/schedules", {
+    headers: buildEmployeeHeaders(user),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "ไม่สามารถโหลดรายการตั้งค่าแจ้งเตือนอีเมลได้");
+  }
+  return data.schedules || [];
+}
+
+export async function saveEmailAlertSchedule(
+  user: Employee,
+  payload: Partial<EmailAlertSchedule>
+): Promise<EmailAlertSchedule> {
+  const res = await fetch("/api/email-alerts/schedules", {
+    method: "POST",
+    headers: buildEmployeeHeaders(user),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "บันทึกการตั้งค่าไม่สำเร็จ");
+  }
+  return data.schedule as EmailAlertSchedule;
+}
+
+export async function deleteEmailAlertSchedule(
+  user: Employee,
+  id: string
+): Promise<void> {
+  const res = await fetch(`/api/email-alerts/schedules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: buildEmployeeHeaders(user),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "ลบการตั้งค่าไม่สำเร็จ");
+  }
+}
+
+export async function previewEmailAlert(
+  user: Employee,
+  payload: Partial<EmailAlertSchedule>
+): Promise<{
+  subject: string;
+  html: string;
+  outOfStockCount: number;
+  mustBuyCount: number;
+  totalItems: number;
+  totalEstimatedCost: number;
+}> {
+  const res = await fetch("/api/email-alerts/preview", {
+    method: "POST",
+    headers: buildEmployeeHeaders(user),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "ไม่สามารถสร้างตัวอย่างอีเมลได้");
+  }
+  return {
+    subject: data.subject,
+    html: data.html,
+    outOfStockCount: data.outOfStockCount,
+    mustBuyCount: data.mustBuyCount,
+    totalItems: data.totalItems,
+    totalEstimatedCost: data.totalEstimatedCost,
+  };
+}
+
+export async function sendTestEmailAlert(
+  user: Employee,
+  scheduleId: string
+): Promise<{
+  status: string;
+  outOfStockCount: number;
+  mustBuyCount: number;
+  totalItems: number;
+  subject: string;
+}> {
+  const res = await fetch("/api/email-alerts/send-test", {
+    method: "POST",
+    headers: buildEmployeeHeaders(user),
+    body: JSON.stringify({ scheduleId }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "ส่งอีเมลไม่สำเร็จ");
+  }
+  return data.result;
+}
+
+export async function runDueEmailAlertsNow(user: Employee): Promise<{
+  checked: number;
+  triggered: number;
+  results: Array<{
+    scheduleId: string;
+    recipientEmail: string;
+    status: string;
+    errorMessage?: string;
+  }>;
+}> {
+  const res = await fetch("/api/email-alerts/run-due", {
+    method: "POST",
+    headers: buildEmployeeHeaders(user),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "ไม่สามารถสั่งรันรอบส่งอีเมลได้");
+  }
+  return {
+    checked: data.checked,
+    triggered: data.triggered,
+    results: data.results || [],
+  };
+}
+
+export async function fetchEmailAlertLogs(
+  user: Employee
+): Promise<EmailAlertLog[]> {
+  const res = await fetch("/api/email-alerts/logs", {
+    headers: buildEmployeeHeaders(user),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || "ไม่สามารถโหลดประวัติการส่งอีเมลได้");
+  }
+  return data.logs || [];
 }

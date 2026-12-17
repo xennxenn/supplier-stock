@@ -92,6 +92,7 @@ export type NavTab =
   | "transactions"
   | "movement"
   | "alerts"
+  | "emailAlerts"
   | "forecast"
   | "purchaseOrders"
   | "monthlyUsage"
@@ -227,6 +228,7 @@ export interface Employee {
   role: "admin" | "manager" | "staff";
   department: string;
   employeeCode?: string;
+  email?: string;
   perms: EmployeePermissions;
   allowedLines?: string[]; // Allowed production lines (empty or containing "ALL" means all lines)
   allowedSuppliers?: string[]; // Allowed suppliers (empty or containing "ALL" means all suppliers)
@@ -256,4 +258,51 @@ export interface OrderStatus {
   isOrdered: boolean;
   lotNumber: string;
   updatedAt: string;
+}
+
+export interface EmailAlertSchedule {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  recipientEmail: string;
+  enabled: boolean;
+  daysOfWeek: number[]; // 0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat
+  sendTime: string; // "HH:mm" in Asia/Bangkok (UTC+7)
+  allowedLines: string[]; // empty = all lines
+  allowedSuppliers: string[]; // empty = all suppliers
+  includeOutOfStock: boolean; // หมดสต็อก (currentBalance <= 0)
+  includeMustBuy: boolean; // ต้องซื้อ (0 < currentBalance <= minStock)
+  excludeOrdered: boolean; // ข้ามรายการที่สั่งซื้อแล้ว (in orderStatuses)
+  lastSentAt?: string | null;
+  lastSentDateKey?: string | null; // "YYYY-MM-DD" in Asia/Bangkok
+  lastStatus?: "idle" | "sent" | "skipped_empty" | "error";
+  lastError?: string | null;
+  lastItemCount?: number;
+  updatedAt: string;
+}
+
+export interface EmailAlertLog {
+  id: string;
+  scheduleId: string;
+  employeeId: string;
+  employeeName: string;
+  recipientEmail: string;
+  trigger: "scheduled" | "manual";
+  status: "sent" | "skipped_empty" | "error";
+  outOfStockCount: number;
+  mustBuyCount: number;
+  totalItems: number;
+  subject: string;
+  errorMessage?: string;
+  sentAt: string;
+}
+
+export interface EmailSenderStatus {
+  configured: boolean;
+  provider: "gmail-smtp" | "smtp" | "resend" | "none";
+  senderAddress: string | null;
+  timezone: string;
+  serverTimeBangkok: string;
+  schedulerRunning: boolean;
+  cronProtected: boolean;
 }

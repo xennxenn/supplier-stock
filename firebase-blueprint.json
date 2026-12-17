@@ -13,6 +13,7 @@
         "role": { "type": "string", "enum": ["admin", "manager", "staff"], "description": "Role level" },
         "department": { "type": "string", "description": "Assigned department or production line" },
         "employeeCode": { "type": "string", "description": "Official company employee code" },
+        "email": { "type": "string", "format": "email", "maxLength": 120, "description": "Employee email address for stock alert notifications" },
         "perms": { "type": "object", "description": "Fine-grained feature permissions" },
         "allowedLines": { "type": "array", "description": "Allowed production lines" },
         "allowedSuppliers": { "type": "array", "description": "Allowed suppliers" }
@@ -102,6 +103,53 @@
         "data": { "type": "object" }
       },
       "required": ["id", "ts"]
+    },
+    "EmailAlertSchedule": {
+      "title": "EmailAlertSchedule",
+      "description": "Per-employee automated email alert schedule for low stock and out-of-stock items within assigned sections.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100 },
+        "employeeId": { "type": "string", "maxLength": 100 },
+        "employeeName": { "type": "string", "maxLength": 150 },
+        "recipientEmail": { "type": "string", "format": "email", "maxLength": 120 },
+        "enabled": { "type": "boolean" },
+        "daysOfWeek": { "type": "array", "description": "Days of week (0=Sun..6=Sat) to send alert emails" },
+        "sendTime": { "type": "string", "pattern": "^\\d{2}:\\d{2}$", "description": "HH:mm in Asia/Bangkok timezone" },
+        "allowedLines": { "type": "array", "description": "Scoped production lines for alert filtering" },
+        "allowedSuppliers": { "type": "array", "description": "Scoped suppliers for alert filtering" },
+        "includeOutOfStock": { "type": "boolean" },
+        "includeMustBuy": { "type": "boolean" },
+        "excludeOrdered": { "type": "boolean" },
+        "lastSentAt": { "type": "string" },
+        "lastSentDateKey": { "type": "string" },
+        "lastStatus": { "type": "string", "enum": ["idle", "sent", "skipped_empty", "error"] },
+        "lastError": { "type": "string" },
+        "lastItemCount": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "employeeId", "recipientEmail", "enabled", "daysOfWeek", "sendTime"]
+    },
+    "EmailAlertLog": {
+      "title": "EmailAlertLog",
+      "description": "Delivery history log of automated and manual stock alert emails.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 100 },
+        "scheduleId": { "type": "string", "maxLength": 100 },
+        "employeeId": { "type": "string", "maxLength": 100 },
+        "employeeName": { "type": "string", "maxLength": 150 },
+        "recipientEmail": { "type": "string", "maxLength": 120 },
+        "trigger": { "type": "string", "enum": ["scheduled", "manual"] },
+        "status": { "type": "string", "enum": ["sent", "skipped_empty", "error"] },
+        "outOfStockCount": { "type": "number" },
+        "mustBuyCount": { "type": "number" },
+        "totalItems": { "type": "number" },
+        "subject": { "type": "string", "maxLength": 240 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "sentAt": { "type": "string" }
+      },
+      "required": ["id", "scheduleId", "recipientEmail", "status", "sentAt"]
     }
   },
   "firestore": {
@@ -128,6 +176,14 @@
     "/backups/{backupId}": {
       "schema": { "$ref": "#/entities/Backup" },
       "description": "System data snapshots and restore backups."
+    },
+    "/emailAlertSchedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/EmailAlertSchedule" },
+      "description": "Per-employee automated stock alert email schedules."
+    },
+    "/emailAlertLogs/{logId}": {
+      "schema": { "$ref": "#/entities/EmailAlertLog" },
+      "description": "Delivery history logs for automated and test stock alert emails."
     }
   }
 }

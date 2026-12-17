@@ -37,6 +37,30 @@ service cloud.firestore {
       return data.id is string;
     }
 
+    function isValidEmailAlertSchedule(data) {
+      return data.id is string
+        && data.id.size() > 0 && data.id.size() <= 100
+        && data.employeeId is string
+        && data.employeeId.size() > 0 && data.employeeId.size() <= 100
+        && data.recipientEmail is string
+        && data.recipientEmail.size() <= 120
+        && data.enabled is bool
+        && data.daysOfWeek is list
+        && data.daysOfWeek.size() <= 7
+        && data.sendTime is string
+        && data.sendTime.matches('^\\d{2}:\\d{2}$');
+    }
+
+    function isValidEmailAlertLog(data) {
+      return data.id is string
+        && data.id.size() > 0 && data.id.size() <= 100
+        && data.scheduleId is string
+        && data.recipientEmail is string
+        && data.recipientEmail.size() <= 120
+        && data.status in ['sent', 'skipped_empty', 'error']
+        && data.sentAt is string;
+    }
+
     match /employees/{employeeId} {
       allow read: if true;
       allow create, update: if isValidEmployee(request.resource.data);
@@ -70,6 +94,18 @@ service cloud.firestore {
     match /backups/{backupId} {
       allow read: if true;
       allow create, update: if isValidBackup(request.resource.data);
+      allow delete: if true;
+    }
+
+    match /emailAlertSchedules/{scheduleId} {
+      allow read: if true;
+      allow create, update: if isValidEmailAlertSchedule(request.resource.data);
+      allow delete: if true;
+    }
+
+    match /emailAlertLogs/{logId} {
+      allow read: if true;
+      allow create, update: if isValidEmailAlertLog(request.resource.data);
       allow delete: if true;
     }
   }

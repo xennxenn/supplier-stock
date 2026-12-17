@@ -1,13 +1,33 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
 import fs from "fs";
 import zlib from "zlib";
+import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import Papa from "papaparse";
-import type { StockItem, Transaction, SheetsSyncData, Employee, BackupEntry } from "./src/types";
+import type {
+  StockItem,
+  Transaction,
+  SheetsSyncData,
+  Employee,
+  BackupEntry,
+  EmailAlertSchedule,
+  EmailAlertLog,
+} from "./src/types";
 
 import { initializeApp } from "firebase/app";
 import { getFirestore, collection, getDocs, doc, setDoc, deleteDoc, writeBatch, query, orderBy, limit, setLogLevel } from "firebase/firestore";
+import {
+  EmailAlertStore,
+  buildAlertEmailContent,
+  deliverEmail,
+  filterAlertItemsForSchedule,
+  getBangkokTime,
+  getSenderStatus,
+  isValidEmail,
+  parseSendTimeToMinutes,
+} from "./server/emailAlertService";
 
 try {
   setLogLevel("error");
@@ -1252,6 +1272,7 @@ app.post("/api/employees", rateLimiter(60), async (req, res) => {
       role: (["admin", "manager", "staff"].includes(e.role) ? e.role : "staff") as any,
       department: sanitizeText(e.department),
       employeeCode: sanitizeText(e.employeeCode),
+      email: isValidEmail(e.email) ? e.email.trim().toLowerCase() : "",
       allowedLines: Array.isArray(e.allowedLines)
         ? e.allowedLines.map((l: any) => sanitizeText(l)).filter(Boolean)
         : [],
@@ -1329,6 +1350,535 @@ app.get("/api/sync-status", rateLimiter(120), (_req, res) => {
     totalTransactions: allTransactionsCache.length || cachedData?.totalTransactions || 0,
     cacheTtlMs: CACHE_TTL_MS,
   });
+});
+
+// ---------------- Automated Stock Email Alerts & Scheduler ----------------
+
+const emailAlertStore = new EmailAlertStore(db, DATA_DIR);
+let isRunningEmailScheduler = false;
+
+async function resolveCallerEmployee(req: express.Request): Promise<Employee | null> {
+  const empId = String(req.headers["x-employee-id"] || "").trim();
+  const empUser = String(req.headers["x-employee-username"] || "").trim().toLowerCase();
+  if (!empId) return null;
+  const emps = await getStoredEmployees();
+  const found = emps.find((e) => e.id === empId);
+  if (!found) return null;
+  if (empUser) {
+    const validUser = (found.username || found.employeeCode || found.id).trim().toLowerCase();
+    if (validUser !== empUser) return null;
+  }
+  return found;
+}
+
+function canManageAllEmailAlerts(emp: Employee | null): boolean {
+  if (!emp) return false;
+  return emp.role === "admin" || emp.role === "manager" || Boolean(emp.perms?.employees);
+}
+
+function hasValidCronBearer(req: express.Request): boolean {
+  const secret = (process.env.CRON_SECRET || "").trim();
+  if (!secret) return false;
+  const authHeader = String(req.headers.authorization || "");
+  if (!authHeader.startsWith("Bearer ")) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token) return false;
+  const a = Buffer.from(token, "utf8");
+  const b = Buffer.from(secret, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function dispatchScheduleEmail(
+  schedule: EmailAlertSchedule,
+  trigger: "scheduled" | "manual",
+  forceEvenIfEmpty = false
+): Promise<{
+  status: "sent" | "skipped_empty" | "error";
+  outOfStockCount: number;
+  mustBuyCount: number;
+  totalItems: number;
+  subject: string;
+  errorMessage?: string;
+}> {
+  const bkk = getBangkokTime();
+  const syncData = await fetchAndParseSheets(false);
+  const orderStatuses = await getStoredOrderStatus();
+  const filtered = filterAlertItemsForSchedule(
+    syncData.stockItems || [],
+    orderStatuses || [],
+    schedule
+  );
+
+  const outOfStockCount = filtered.outOfStock.length;
+  const mustBuyCount = filtered.mustBuy.length;
+  const totalItems = filtered.allRows.length;
+  const appUrl = (process.env.APP_URL || "").trim();
+  const emailContent = buildAlertEmailContent(schedule, filtered, appUrl);
+  const nowIso = new Date().toISOString();
+
+  if (totalItems === 0 && !forceEvenIfEmpty) {
+    const updated: EmailAlertSchedule = {
+      ...schedule,
+      lastSentDateKey: trigger === "scheduled" ? bkk.dateKey : schedule.lastSentDateKey || null,
+      lastStatus: "skipped_empty",
+      lastError: null,
+      lastItemCount: 0,
+      updatedAt: nowIso,
+    };
+    await emailAlertStore.saveSchedule(updated);
+    const logEntry: EmailAlertLog = {
+      id: `elog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      scheduleId: schedule.id,
+      employeeId: schedule.employeeId,
+      employeeName: schedule.employeeName,
+      recipientEmail: schedule.recipientEmail,
+      trigger,
+      status: "skipped_empty",
+      outOfStockCount: 0,
+      mustBuyCount: 0,
+      totalItems: 0,
+      subject: emailContent.subject,
+      sentAt: nowIso,
+    };
+    await emailAlertStore.appendLog(logEntry);
+    return {
+      status: "skipped_empty",
+      outOfStockCount: 0,
+      mustBuyCount: 0,
+      totalItems: 0,
+      subject: emailContent.subject,
+    };
+  }
+
+  try {
+    await deliverEmail({
+      to: schedule.recipientEmail,
+      subject: emailContent.subject,
+      html: emailContent.html,
+      text: emailContent.text,
+    });
+
+    const updated: EmailAlertSchedule = {
+      ...schedule,
+      lastSentAt: nowIso,
+      lastSentDateKey: trigger === "scheduled" ? bkk.dateKey : schedule.lastSentDateKey || null,
+      lastStatus: "sent",
+      lastError: null,
+      lastItemCount: totalItems,
+      updatedAt: nowIso,
+    };
+    await emailAlertStore.saveSchedule(updated);
+
+    const logEntry: EmailAlertLog = {
+      id: `elog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      scheduleId: schedule.id,
+      employeeId: schedule.employeeId,
+      employeeName: schedule.employeeName,
+      recipientEmail: schedule.recipientEmail,
+      trigger,
+      status: "sent",
+      outOfStockCount,
+      mustBuyCount,
+      totalItems,
+      subject: emailContent.subject,
+      sentAt: nowIso,
+    };
+    await emailAlertStore.appendLog(logEntry);
+
+    return {
+      status: "sent",
+      outOfStockCount,
+      mustBuyCount,
+      totalItems,
+      subject: emailContent.subject,
+    };
+  } catch (err: any) {
+    const errMsg = String(err?.message || err || "ไม่สามารถส่งอีเมลได้").slice(0, 480);
+    const updated: EmailAlertSchedule = {
+      ...schedule,
+      lastStatus: "error",
+      lastError: errMsg,
+      lastItemCount: totalItems,
+      updatedAt: nowIso,
+    };
+    await emailAlertStore.saveSchedule(updated);
+
+    const logEntry: EmailAlertLog = {
+      id: `elog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      scheduleId: schedule.id,
+      employeeId: schedule.employeeId,
+      employeeName: schedule.employeeName,
+      recipientEmail: schedule.recipientEmail,
+      trigger,
+      status: "error",
+      outOfStockCount,
+      mustBuyCount,
+      totalItems,
+      subject: emailContent.subject,
+      errorMessage: errMsg,
+      sentAt: nowIso,
+    };
+    await emailAlertStore.appendLog(logEntry);
+
+    return {
+      status: "error",
+      outOfStockCount,
+      mustBuyCount,
+      totalItems,
+      subject: emailContent.subject,
+      errorMessage: errMsg,
+    };
+  }
+}
+
+async function runDueEmailAlerts(): Promise<{
+  checked: number;
+  triggered: number;
+  results: Array<{ scheduleId: string; recipientEmail: string; status: string; errorMessage?: string }>;
+}> {
+  if (isRunningEmailScheduler) {
+    return { checked: 0, triggered: 0, results: [] };
+  }
+  isRunningEmailScheduler = true;
+  try {
+    const bkk = getBangkokTime();
+    const schedules = await emailAlertStore.getSchedules();
+    const results: Array<{
+      scheduleId: string;
+      recipientEmail: string;
+      status: string;
+      errorMessage?: string;
+    }> = [];
+
+    for (const sched of schedules) {
+      if (!sched.enabled) continue;
+      if (!isValidEmail(sched.recipientEmail)) continue;
+      if (!Array.isArray(sched.daysOfWeek) || !sched.daysOfWeek.includes(bkk.dayOfWeek)) continue;
+      if (sched.lastSentDateKey === bkk.dateKey) continue;
+
+      const targetMinutes = parseSendTimeToMinutes(sched.sendTime);
+      if (bkk.minutesOfDay < targetMinutes) continue;
+
+      const outcome = await dispatchScheduleEmail(sched, "scheduled", false);
+      results.push({
+        scheduleId: sched.id,
+        recipientEmail: sched.recipientEmail,
+        status: outcome.status,
+        errorMessage: outcome.errorMessage,
+      });
+    }
+
+    return {
+      checked: schedules.length,
+      triggered: results.length,
+      results,
+    };
+  } finally {
+    isRunningEmailScheduler = false;
+  }
+}
+
+// Check scheduled email alerts every 60 seconds (Thailand time Asia/Bangkok)
+setInterval(() => {
+  const status = getSenderStatus();
+  if (!status.configured) return;
+  runDueEmailAlerts().catch((err) => {
+    console.warn("Scheduled email alerts tick failed:", err);
+  });
+}, 60 * 1000);
+
+app.get("/api/email-alerts/status", rateLimiter(120), (_req, res) => {
+  res.json({ success: true, status: getSenderStatus() });
+});
+
+app.get("/api/email-alerts/schedules", rateLimiter(120), async (req, res) => {
+  try {
+    const caller = await resolveCallerEmployee(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: "กรุณาเข้าสู่ระบบก่อนใช้งาน" });
+    }
+    const all = await emailAlertStore.getSchedules();
+    const visible = canManageAllEmailAlerts(caller)
+      ? all
+      : all.filter((s) => s.employeeId === caller.id);
+    res.json({ success: true, schedules: visible });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/email-alerts/schedules", rateLimiter(40), async (req, res) => {
+  try {
+    const caller = await resolveCallerEmployee(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: "กรุณาเข้าสู่ระบบก่อนใช้งาน" });
+    }
+
+    const body = req.body || {};
+    const targetEmployeeId = sanitizeText(body.employeeId) || caller.id;
+    const isAdminOrMgr = canManageAllEmailAlerts(caller);
+
+    if (!isAdminOrMgr && targetEmployeeId !== caller.id) {
+      return res.status(403).json({
+        success: false,
+        error: "คุณสามารถแก้ไขการแจ้งเตือนอีเมลได้เฉพาะบัญชีของตนเองเท่านั้น",
+      });
+    }
+
+    const recipientEmail = String(body.recipientEmail || "").trim().toLowerCase();
+    if (!isValidEmail(recipientEmail)) {
+      return res.status(400).json({
+        success: false,
+        error: "กรุณาระบุอีเมลผู้รับให้ถูกต้อง (เช่น name@company.com)",
+      });
+    }
+
+    const rawDays: number[] = Array.isArray(body.daysOfWeek)
+      ? Array.from(
+          new Set<number>(
+            body.daysOfWeek
+              .map((d: unknown) => Number(d))
+              .filter((d: number) => Number.isInteger(d) && d >= 0 && d <= 6)
+          )
+        ).sort((a, b) => a - b)
+      : [1];
+
+    if (rawDays.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "กรุณาเลือกวันส่งอีเมลอย่างน้อย 1 วัน (เช่น ทุกวันจันทร์)",
+      });
+    }
+
+    const rawSendTime = String(body.sendTime || "08:00").trim();
+    const sendTime = /^\d{2}:\d{2}$/.test(rawSendTime) ? rawSendTime : "08:00";
+
+    const emps = await getStoredEmployees();
+    const targetEmp = emps.find((e) => e.id === targetEmployeeId);
+
+    let allowedLines = Array.isArray(body.allowedLines)
+      ? body.allowedLines.map((l: unknown) => sanitizeText(l)).filter(Boolean)
+      : targetEmp?.allowedLines || [];
+    let allowedSuppliers = Array.isArray(body.allowedSuppliers)
+      ? body.allowedSuppliers.map((s: unknown) => sanitizeText(s)).filter(Boolean)
+      : targetEmp?.allowedSuppliers || [];
+
+    // Enforce section boundary for non-admin/non-manager staff
+    if (!isAdminOrMgr) {
+      if (caller.allowedLines && caller.allowedLines.length > 0 && !caller.allowedLines.includes("ALL")) {
+        const filtered = allowedLines.filter((l: string) => caller.allowedLines!.includes(l));
+        allowedLines = filtered.length > 0 ? filtered : caller.allowedLines;
+      }
+      if (
+        caller.allowedSuppliers &&
+        caller.allowedSuppliers.length > 0 &&
+        !caller.allowedSuppliers.includes("ALL")
+      ) {
+        const filtered = allowedSuppliers.filter((s: string) => caller.allowedSuppliers!.includes(s));
+        allowedSuppliers = filtered.length > 0 ? filtered : caller.allowedSuppliers;
+      }
+    }
+
+    const existingSchedules = await emailAlertStore.getSchedules();
+    const scheduleId =
+      sanitizeText(body.id) || `sched_${targetEmployeeId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+    const existing = existingSchedules.find((s) => s.id === scheduleId);
+
+    const schedule: EmailAlertSchedule = {
+      id: scheduleId,
+      employeeId: targetEmployeeId,
+      employeeName: sanitizeText(body.employeeName) || targetEmp?.name || caller.name,
+      recipientEmail,
+      enabled: body.enabled !== false,
+      daysOfWeek: rawDays,
+      sendTime,
+      allowedLines,
+      allowedSuppliers,
+      includeOutOfStock: body.includeOutOfStock !== false,
+      includeMustBuy: body.includeMustBuy !== false,
+      excludeOrdered: body.excludeOrdered !== false,
+      lastSentAt: existing?.lastSentAt || null,
+      lastSentDateKey: existing?.lastSentDateKey || null,
+      lastStatus: existing?.lastStatus || "idle",
+      lastError: existing?.lastError || null,
+      lastItemCount: existing?.lastItemCount || 0,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const saved = await emailAlertStore.saveSchedule(schedule);
+
+    // Sync recipientEmail back to Employee profile if missing or updated
+    if (targetEmp && targetEmp.email !== recipientEmail) {
+      const updatedEmps = emps.map((e) =>
+        e.id === targetEmp.id ? { ...e, email: recipientEmail } : e
+      );
+      await saveStoredEmployees(updatedEmps);
+    }
+
+    res.json({ success: true, schedule: saved });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete("/api/email-alerts/schedules/:id", rateLimiter(30), async (req, res) => {
+  try {
+    const caller = await resolveCallerEmployee(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: "กรุณาเข้าสู่ระบบก่อนใช้งาน" });
+    }
+    const id = sanitizeText(req.params.id);
+    const all = await emailAlertStore.getSchedules();
+    const target = all.find((s) => s.id === id);
+    if (!target) {
+      return res.status(404).json({ success: false, error: "ไม่พบรายการตั้งค่าแจ้งเตือนนี้" });
+    }
+    if (!canManageAllEmailAlerts(caller) && target.employeeId !== caller.id) {
+      return res.status(403).json({ success: false, error: "ไม่มีสิทธิ์ลบการตั้งค่าของผู้อื่น" });
+    }
+    await emailAlertStore.deleteSchedule(id);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/email-alerts/preview", rateLimiter(40), async (req, res) => {
+  try {
+    const caller = await resolveCallerEmployee(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: "กรุณาเข้าสู่ระบบก่อนใช้งาน" });
+    }
+
+    const body = req.body || {};
+    const isAdminOrMgr = canManageAllEmailAlerts(caller);
+    let allowedLines = Array.isArray(body.allowedLines)
+      ? body.allowedLines.map((l: unknown) => sanitizeText(l)).filter(Boolean)
+      : [];
+    let allowedSuppliers = Array.isArray(body.allowedSuppliers)
+      ? body.allowedSuppliers.map((s: unknown) => sanitizeText(s)).filter(Boolean)
+      : [];
+
+    if (!isAdminOrMgr) {
+      if (caller.allowedLines && caller.allowedLines.length > 0 && !caller.allowedLines.includes("ALL")) {
+        const filtered = allowedLines.filter((l: string) => caller.allowedLines!.includes(l));
+        allowedLines = filtered.length > 0 ? filtered : caller.allowedLines;
+      }
+      if (
+        caller.allowedSuppliers &&
+        caller.allowedSuppliers.length > 0 &&
+        !caller.allowedSuppliers.includes("ALL")
+      ) {
+        const filtered = allowedSuppliers.filter((s: string) => caller.allowedSuppliers!.includes(s));
+        allowedSuppliers = filtered.length > 0 ? filtered : caller.allowedSuppliers;
+      }
+    }
+
+    const draftSchedule: EmailAlertSchedule = {
+      id: sanitizeText(body.id) || "preview",
+      employeeId: sanitizeText(body.employeeId) || caller.id,
+      employeeName: sanitizeText(body.employeeName) || caller.name,
+      recipientEmail: String(body.recipientEmail || "preview@example.com").trim(),
+      enabled: true,
+      daysOfWeek: Array.isArray(body.daysOfWeek) ? body.daysOfWeek : [1],
+      sendTime: String(body.sendTime || "08:00"),
+      allowedLines,
+      allowedSuppliers,
+      includeOutOfStock: body.includeOutOfStock !== false,
+      includeMustBuy: body.includeMustBuy !== false,
+      excludeOrdered: body.excludeOrdered !== false,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const syncData = await fetchAndParseSheets(false);
+    const orderStatuses = await getStoredOrderStatus();
+    const filtered = filterAlertItemsForSchedule(
+      syncData.stockItems || [],
+      orderStatuses || [],
+      draftSchedule
+    );
+    const content = buildAlertEmailContent(
+      draftSchedule,
+      filtered,
+      (process.env.APP_URL || "").trim()
+    );
+
+    res.json({
+      success: true,
+      subject: content.subject,
+      html: content.html,
+      outOfStockCount: filtered.outOfStock.length,
+      mustBuyCount: filtered.mustBuy.length,
+      totalItems: filtered.allRows.length,
+      totalEstimatedCost: filtered.totalEstimatedCost,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/email-alerts/send-test", rateLimiter(15), async (req, res) => {
+  try {
+    const caller = await resolveCallerEmployee(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: "กรุณาเข้าสู่ระบบก่อนใช้งาน" });
+    }
+
+    const scheduleId = sanitizeText(req.body?.scheduleId);
+    const all = await emailAlertStore.getSchedules();
+    const target = all.find((s) => s.id === scheduleId);
+    if (!target) {
+      return res.status(404).json({ success: false, error: "กรุณาบันทึกการตั้งค่าก่อนกดส่งทดสอบ" });
+    }
+    if (!canManageAllEmailAlerts(caller) && target.employeeId !== caller.id) {
+      return res.status(403).json({ success: false, error: "ไม่มีสิทธิ์ส่งอีเมลแทนพนักงานท่านอื่น" });
+    }
+
+    const result = await dispatchScheduleEmail(target, "manual", true);
+    if (result.status === "error") {
+      return res.status(400).json({
+        success: false,
+        error: result.errorMessage || "ส่งอีเมลไม่สำเร็จ",
+        result,
+      });
+    }
+
+    res.json({ success: true, result });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/email-alerts/run-due", rateLimiter(10), async (req, res) => {
+  try {
+    const cronOk = hasValidCronBearer(req);
+    const caller = cronOk ? null : await resolveCallerEmployee(req);
+    if (!cronOk && !canManageAllEmailAlerts(caller)) {
+      return res.status(403).json({ success: false, error: "ต้องเป็น Admin/Manager หรือใช้ CRON_SECRET" });
+    }
+
+    const summary = await runDueEmailAlerts();
+    res.json({ success: true, ...summary });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/email-alerts/logs", rateLimiter(100), async (req, res) => {
+  try {
+    const caller = await resolveCallerEmployee(req);
+    if (!caller) {
+      return res.status(401).json({ success: false, error: "กรุณาเข้าสู่ระบบก่อนใช้งาน" });
+    }
+    const logs = await emailAlertStore.getLogs(100);
+    const visible = canManageAllEmailAlerts(caller)
+      ? logs
+      : logs.filter((l) => l.employeeId === caller.id);
+    res.json({ success: true, logs: visible });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ---------------- Vite Middleware & Startup ----------------

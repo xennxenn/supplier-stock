@@ -157,6 +157,8 @@ export function canAccessTab(
       return hasPermission(user, "receive") || hasPermission(user, "issue");
     case "alerts":
       return hasPermission(user, "viewAlerts") || hasPermission(user, "view");
+    case "emailAlerts":
+      return hasPermission(user, "viewAlerts") || hasPermission(user, "view");
     case "forecast":
       return hasPermission(user, "viewForecast") || hasPermission(user, "view");
     case "purchaseOrders":

@@ -23,6 +23,7 @@ import {
   Boxes,
   Calendar,
   AlertCircle,
+  Mail,
 } from "lucide-react";
 import type {
   StockItem,
@@ -51,6 +52,7 @@ interface LowStockAlertsViewProps {
     bufferPercent: number
   ) => void;
   onNavigateToMonthly?: () => void;
+  onNavigateToEmailAlerts?: () => void;
 }
 
 type LowStockSortField =
@@ -77,6 +79,7 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
   onQuickMove,
   onCreatePurchaseOrder,
   onNavigateToMonthly,
+  onNavigateToEmailAlerts,
 }) => {
   const canReceive = hasPermission(currentUser, "receive");
   const canExport = hasPermission(currentUser, "importExport");
@@ -692,6 +695,16 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onNavigateToEmailAlerts && (
+            <button
+              onClick={onNavigateToEmailAlerts}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white shadow-sm transition cursor-pointer"
+              title="ตั้งค่าส่งอีเมลแจ้งเตือนสต็อกต้องซื้อและหมดสต็อกอัตโนมัติ"
+            >
+              <Mail className="w-4 h-4" />
+              <span>ตั้งค่าส่งเมลอัตโนมัติ</span>
+            </button>
+          )}
           {onNavigateToMonthly && (
             <button
               onClick={onNavigateToMonthly}

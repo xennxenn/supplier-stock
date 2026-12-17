@@ -12,6 +12,7 @@ import { BackupExportView } from "./components/BackupExportView";
 import { PurchaseOrdersView } from "./components/PurchaseOrdersView";
 import { ThemeSettingsView } from "./components/ThemeSettingsView";
 import { MonthlyUsageReport } from "./components/MonthlyUsageReport";
+import { EmailAlertsView } from "./components/EmailAlertsView";
 import { ItemDetailModal } from "./components/ItemDetailModal";
 import { LoginScreen } from "./components/LoginScreen";
 import {
@@ -112,7 +113,13 @@ class ViewErrorBoundary extends Component<
 }
 
 function isSameEmployeeConfig(a: Employee, b: Employee): boolean {
-  if (a.id !== b.id || a.name !== b.name || a.role !== b.role || a.department !== b.department) {
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.role !== b.role ||
+    a.department !== b.department ||
+    (a.email || "") !== (b.email || "")
+  ) {
     return false;
   }
   const linesA = (a.allowedLines || []).slice().sort().join("|");
@@ -150,6 +157,7 @@ const VALID_TABS: Set<NavTab> = new Set([
   "movement",
   "monthlyUsage",
   "alerts",
+  "emailAlerts",
   "forecast",
   "purchaseOrders",
   "reports",
@@ -824,6 +832,18 @@ export default function App() {
               onQuickMove={handleQuickMove}
               onCreatePurchaseOrder={handleCreatePurchaseOrder}
               onNavigateToMonthly={() => setActiveTab("monthlyUsage")}
+              onNavigateToEmailAlerts={() => setActiveTab("emailAlerts")}
+            />
+          )}
+
+          {activeTab === "emailAlerts" && (
+            <EmailAlertsView
+              currentUser={currentUser}
+              employees={employees}
+              items={items}
+              availableLines={allUniqueLines}
+              availableSuppliers={allUniqueSuppliers}
+              onRefreshEmployees={syncEmployees}
             />
           )}
 

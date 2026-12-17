@@ -17,6 +17,7 @@ import {
   FileText,
   Sparkles,
   Calendar,
+  Mail,
 } from "lucide-react";
 import type { Employee, NavTab } from "../types";
 import { canAccessTab } from "../utils/permissionUtils";
@@ -83,6 +84,11 @@ export const Navbar: React.FC<NavbarProps> = ({
       label: "เตือนสั่งซื้อ",
       icon: AlertTriangle,
       badge: lowStockCount > 0 ? lowStockCount : undefined,
+    },
+    {
+      id: "emailAlerts",
+      label: "แจ้งเตือนอีเมล",
+      icon: Mail,
     },
     {
       id: "forecast",
