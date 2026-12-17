@@ -25,14 +25,31 @@ const STOCK_SHEET_URL =
 const TRANSACTIONS_SHEET_URL =
   "https://docs.google.com/spreadsheets/d/e/2PACX-1vS9Fm4Y7_BJZcpoolwOFQD6u0Exz4DdbKuFeV5oSjEsL9Pe_P560uyN0bSw522woUtA-JCbsCHJQ5eU/pub?gid=0&single=true&output=csv";
 
+async function safeReadJson<T = any>(res: Response): Promise<T | null> {
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  const text = await res.text();
+  if (!text) return null;
+  if (!ct.includes("application/json") && !text.trim().startsWith("{") && !text.trim().startsWith("[")) {
+    return null;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+const STATIC_HOST_API_ERROR =
+  "ไม่พบเซิร์ฟเวอร์ Backend (/api/*) — หาก Deploy จากไฟล์ ZIP กรุณาใช้โฮสต์ที่รัน Node.js Server (npm run build แล้ว npm start) และตั้งค่า Environment Variables ให้ครบถ้วน";
+
 export async function fetchSheetsData(force = false): Promise<SheetsSyncData> {
   // Try backend proxy first
   try {
     const url = `/api/sync-sheets${force ? "?force=true" : ""}`;
     const res = await fetch(url);
     if (res.ok) {
-      const data = (await res.json()) as SheetsSyncData;
-      if (data.success && data.stockItems?.length > 0) {
+      const data = await safeReadJson<SheetsSyncData>(res);
+      if (data && data.success && data.stockItems?.length > 0) {
         return data;
       }
     }
@@ -251,11 +268,11 @@ export async function loginOnline(username: string, password: string): Promise<{
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, password }),
     });
-    const data = await res.json();
-    if (res.ok && data.success) {
+    const data = await safeReadJson(res);
+    if (res.ok && data?.success) {
       return data;
     }
-    return { success: false, error: data.error || "เข้าสู่ระบบไม่สำเร็จ" };
+    return { success: false, error: data?.error || "เข้าสู่ระบบไม่สำเร็จ" };
   } catch (err: any) {
     console.warn("Server login request failed:", err);
     return { success: false, error: err.message || "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้" };
@@ -389,8 +406,8 @@ export async function fetchEmailSenderStatus(): Promise<EmailSenderStatus | null
   try {
     const res = await fetch("/api/email-alerts/status");
     if (!res.ok) return null;
-    const data = await res.json();
-    return data.success ? (data.status as EmailSenderStatus) : null;
+    const data = await safeReadJson(res);
+    return data?.success ? (data.status as EmailSenderStatus) : null;
   } catch {
     return null;
   }
@@ -402,7 +419,8 @@ export async function fetchEmailAlertSchedules(
   const res = await fetch("/api/email-alerts/schedules", {
     headers: buildEmployeeHeaders(user),
   });
-  const data = await res.json();
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "ไม่สามารถโหลดรายการตั้งค่าแจ้งเตือนอีเมลได้");
   }
@@ -418,7 +436,8 @@ export async function saveEmailAlertSchedule(
     headers: buildEmployeeHeaders(user),
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "บันทึกการตั้งค่าไม่สำเร็จ");
   }
@@ -433,7 +452,8 @@ export async function deleteEmailAlertSchedule(
     method: "DELETE",
     headers: buildEmployeeHeaders(user),
   });
-  const data = await res.json().catch(() => ({}));
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "ลบการตั้งค่าไม่สำเร็จ");
   }
@@ -455,7 +475,8 @@ export async function previewEmailAlert(
     headers: buildEmployeeHeaders(user),
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "ไม่สามารถสร้างตัวอย่างอีเมลได้");
   }
@@ -484,7 +505,8 @@ export async function sendTestEmailAlert(
     headers: buildEmployeeHeaders(user),
     body: JSON.stringify({ scheduleId }),
   });
-  const data = await res.json();
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "ส่งอีเมลไม่สำเร็จ");
   }
@@ -505,7 +527,8 @@ export async function runDueEmailAlertsNow(user: Employee): Promise<{
     method: "POST",
     headers: buildEmployeeHeaders(user),
   });
-  const data = await res.json();
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "ไม่สามารถสั่งรันรอบส่งอีเมลได้");
   }
@@ -522,9 +545,28 @@ export async function fetchEmailAlertLogs(
   const res = await fetch("/api/email-alerts/logs", {
     headers: buildEmployeeHeaders(user),
   });
-  const data = await res.json();
+  const data = await safeReadJson(res);
+  if (!data) throw new Error(STATIC_HOST_API_ERROR);
   if (!res.ok || !data.success) {
     throw new Error(data.error || "ไม่สามารถโหลดประวัติการส่งอีเมลได้");
   }
   return data.logs || [];
+}
+
+export async function syncCancelledItemOnline(payload: {
+  barcode: string;
+  name?: string;
+  isCancelled: boolean;
+  reason?: string;
+  cancelledBy?: string;
+}): Promise<void> {
+  try {
+    await fetch("/api/cancelled-items", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Firestore is already updated directly; server sync is best-effort
+  }
 }

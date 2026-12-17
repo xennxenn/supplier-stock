@@ -12,11 +12,12 @@ import {
 import type {
   StockItem,
   OrderStatus,
+  CancelledItem,
   EmailAlertSchedule,
   EmailAlertLog,
   EmailSenderStatus,
 } from "../src/types";
-import { isLineAllowed, isSupplierAllowed } from "../src/utils/permissionUtils";
+import { isLineAllowed, isSupplierAllowed } from "../src/utils/permissionUtils.js";
 
 export const THAI_DAY_NAMES = [
   "อาทิตย์",
@@ -207,7 +208,8 @@ export function filterAlertItemsForSchedule(
   schedule: Pick<
     EmailAlertSchedule,
     "allowedLines" | "allowedSuppliers" | "includeOutOfStock" | "includeMustBuy" | "excludeOrdered"
-  >
+  >,
+  cancelledBarcodes?: Set<string>
 ): {
   outOfStock: AlertStockRow[];
   mustBuy: AlertStockRow[];
@@ -225,6 +227,10 @@ export function filterAlertItemsForSchedule(
   const mustBuy: AlertStockRow[] = [];
 
   for (const item of stockItems) {
+    const bKey = String(item.barcode || "").trim().toLowerCase();
+    // 0. Skip discontinued / cancelled items
+    if (bKey && cancelledBarcodes && cancelledBarcodes.has(bKey)) continue;
+
     // 1. Section / line scope filter
     if (!isLineAllowed(item.line, schedule.allowedLines)) continue;
 
@@ -249,7 +255,6 @@ export function filterAlertItemsForSchedule(
 
     if (!alertType) continue;
 
-    const bKey = String(item.barcode || "").trim().toLowerCase();
     const orderInfo = orderMap.get(bKey);
     const isOrdered = Boolean(orderInfo?.isOrdered);
 
@@ -314,31 +319,176 @@ export function buildAlertEmailContent(
   const safeUrl =
     appUrl && /^https?:\/\//i.test(appUrl) ? appUrl : "";
 
-  const displayRows = filtered.allRows.slice(0, 150);
-  const hiddenCount = Math.max(0, filtered.allRows.length - displayRows.length);
+  // Group all rows by Supplier so each Supplier has its own clear table
+  const UNSPECIFIED_SUPPLIER = "ไม่ระบุ Supplier";
+  interface SupplierGroup {
+    supplier: string;
+    rows: AlertStockRow[];
+    outCount: number;
+    buyCount: number;
+    estimatedCost: number;
+  }
 
-  const tableRowsHtml = displayRows
-    .map((r, idx) => {
-      const statusBadge =
-        r.alertType === "out"
-          ? `<span style="display:inline-block;padding:3px 8px;border-radius:999px;background:#ffe4e6;color:#be123c;font-weight:700;font-size:11px;white-space:nowrap;">หมดสต็อก</span>`
-          : `<span style="display:inline-block;padding:3px 8px;border-radius:999px;background:#fef3c7;color:#b45309;font-weight:700;font-size:11px;white-space:nowrap;">ต้องซื้อ</span>`;
+  const groupMap = new Map<string, SupplierGroup>();
+  for (const row of filtered.allRows) {
+    const rawSup = String(row.supplier || "").trim();
+    const supName = !rawSup || rawSup === "-" ? UNSPECIFIED_SUPPLIER : rawSup;
+    let grp = groupMap.get(supName);
+    if (!grp) {
+      grp = { supplier: supName, rows: [], outCount: 0, buyCount: 0, estimatedCost: 0 };
+      groupMap.set(supName, grp);
+    }
+    grp.rows.push(row);
+    if (row.alertType === "out") grp.outCount += 1;
+    else grp.buyCount += 1;
+    grp.estimatedCost += row.estimatedCost;
+  }
 
-      const orderedTag = r.isOrdered
-        ? `<div style="font-size:10px;color:#047857;margin-top:2px;">สั่งแล้ว${r.lotNumber ? ` (${escapeHtml(r.lotNumber)})` : ""}</div>`
-        : "";
+  // Sort supplier groups: specified suppliers first (alphabetical Thai, or urgent first — alphabetical makes procurement lookup super easy, unspecified last)
+  const supplierGroups = Array.from(groupMap.values()).sort((a, b) => {
+    if (a.supplier === UNSPECIFIED_SUPPLIER && b.supplier !== UNSPECIFIED_SUPPLIER) return 1;
+    if (b.supplier === UNSPECIFIED_SUPPLIER && a.supplier !== UNSPECIFIED_SUPPLIER) return -1;
+    return a.supplier.localeCompare(b.supplier, "th");
+  });
+
+  // Within each supplier group, show "หมดสต็อก" first, then "ต้องซื้อ", sorted by cost desc
+  for (const grp of supplierGroups) {
+    grp.rows.sort((a, b) => {
+      if (a.alertType !== b.alertType) return a.alertType === "out" ? -1 : 1;
+      return b.estimatedCost - a.estimatedCost || a.name.localeCompare(b.name, "th");
+    });
+  }
+
+  const MAX_TOTAL_ROWS = 220;
+  let renderedRowCount = 0;
+  let hiddenCount = 0;
+
+  // Compact Supplier Summary Table at top (when 2+ suppliers)
+  const supplierOverviewHtml =
+    supplierGroups.length > 1
+      ? `<div style="margin-bottom:20px;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
+          <div style="background:#f1f5f9;padding:10px 14px;font-size:12px;font-weight:800;color:#0f172a;border-bottom:1px solid #cbd5e1;">
+            สรุปรายการแยกตาม Supplier (${supplierGroups.length.toLocaleString()} ราย)
+          </div>
+          <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:12px;">
+            <thead>
+              <tr style="background:#f8fafc;color:#475569;border-bottom:1px solid #e2e8f0;font-size:11px;">
+                <th style="padding:7px 10px;text-align:left;">Supplier</th>
+                <th style="padding:7px 8px;text-align:center;">หมดสต็อก</th>
+                <th style="padding:7px 8px;text-align:center;">ต้องซื้อ</th>
+                <th style="padding:7px 8px;text-align:right;">รวม</th>
+                <th style="padding:7px 10px;text-align:right;">ประมาณการ</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${supplierGroups
+                .map(
+                  (grp, gIdx) => `
+                <tr style="border-bottom:1px solid #f1f5f9;background:${gIdx % 2 === 0 ? "#ffffff" : "#f8fafc"};">
+                  <td style="padding:7px 10px;font-weight:700;color:#0f172a;">${gIdx + 1}. ${escapeHtml(grp.supplier)}</td>
+                  <td style="padding:7px 8px;text-align:center;font-weight:700;color:${grp.outCount > 0 ? "#be123c" : "#94a3b8"};">${grp.outCount.toLocaleString()}</td>
+                  <td style="padding:7px 8px;text-align:center;font-weight:700;color:${grp.buyCount > 0 ? "#b45309" : "#94a3b8"};">${grp.buyCount.toLocaleString()}</td>
+                  <td style="padding:7px 8px;text-align:right;font-weight:700;color:#0369a1;">${grp.rows.length.toLocaleString()}</td>
+                  <td style="padding:7px 10px;text-align:right;font-family:monospace;color:#334155;">฿${grp.estimatedCost.toLocaleString()}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
+  // Individual table card per Supplier
+  const supplierTablesHtml = supplierGroups
+    .map((grp, gIdx) => {
+      const remainingBudget = Math.max(0, MAX_TOTAL_ROWS - renderedRowCount);
+      const visibleRows = grp.rows.slice(0, remainingBudget);
+      const groupHidden = Math.max(0, grp.rows.length - visibleRows.length);
+      renderedRowCount += visibleRows.length;
+      hiddenCount += groupHidden;
+
+      const rowsHtml = visibleRows
+        .map((r, idx) => {
+          const statusBadge =
+            r.alertType === "out"
+              ? `<span style="display:inline-block;padding:3px 8px;border-radius:999px;background:#ffe4e6;color:#be123c;font-weight:700;font-size:11px;white-space:nowrap;">หมดสต็อก</span>`
+              : `<span style="display:inline-block;padding:3px 8px;border-radius:999px;background:#fef3c7;color:#b45309;font-weight:700;font-size:11px;white-space:nowrap;">ต้องซื้อ</span>`;
+
+          const orderedTag = r.isOrdered
+            ? `<div style="font-size:10px;color:#047857;margin-top:2px;">สั่งแล้ว${r.lotNumber ? ` (${escapeHtml(r.lotNumber)})` : ""}</div>`
+            : "";
+
+          return `
+            <tr style="border-bottom:1px solid #e2e8f0;background:${idx % 2 === 0 ? "#ffffff" : "#f8fafc"};">
+              <td style="padding:8px 6px;text-align:center;color:#64748b;font-size:12px;">${idx + 1}</td>
+              <td style="padding:8px 8px;font-family:monospace;font-size:12px;color:#0f172a;white-space:nowrap;">${escapeHtml(r.barcode)}</td>
+              <td style="padding:8px 8px;font-size:12px;color:#0f172a;font-weight:600;">${escapeHtml(r.name)}</td>
+              <td style="padding:8px 8px;font-size:12px;color:#334155;">${escapeHtml(r.line)}</td>
+              <td style="padding:8px 8px;text-align:center;">${statusBadge}${orderedTag}</td>
+              <td style="padding:8px 8px;text-align:right;font-family:monospace;font-weight:700;color:${r.currentBalance <= 0 ? "#be123c" : "#b45309"};">${r.currentBalance.toLocaleString()} ${escapeHtml(r.unit)}</td>
+              <td style="padding:8px 8px;text-align:right;font-family:monospace;color:#475569;">${r.minStock.toLocaleString()}</td>
+              <td style="padding:8px 8px;text-align:right;font-family:monospace;font-weight:700;color:#0369a1;">${r.shortage.toLocaleString()}</td>
+            </tr>`;
+        })
+        .join("");
+
+      const groupSummaryBadges = [
+        grp.outCount > 0
+          ? `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:#ffe4e6;color:#9f1239;font-size:11px;font-weight:700;margin-left:6px;">หมดสต็อก ${grp.outCount}</span>`
+          : "",
+        grp.buyCount > 0
+          ? `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:11px;font-weight:700;margin-left:6px;">ต้องซื้อ ${grp.buyCount}</span>`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("");
 
       return `
-        <tr style="border-bottom:1px solid #e2e8f0;background:${idx % 2 === 0 ? "#ffffff" : "#f8fafc"};">
-          <td style="padding:8px 6px;text-align:center;color:#64748b;font-size:12px;">${idx + 1}</td>
-          <td style="padding:8px 8px;font-family:monospace;font-size:12px;color:#0f172a;white-space:nowrap;">${escapeHtml(r.barcode)}</td>
-          <td style="padding:8px 8px;font-size:12px;color:#0f172a;font-weight:600;">${escapeHtml(r.name)}</td>
-          <td style="padding:8px 8px;font-size:12px;color:#334155;">${escapeHtml(r.line)}<div style="font-size:10px;color:#64748b;">${escapeHtml(r.supplier)}</div></td>
-          <td style="padding:8px 8px;text-align:center;">${statusBadge}${orderedTag}</td>
-          <td style="padding:8px 8px;text-align:right;font-family:monospace;font-weight:700;color:${r.currentBalance <= 0 ? "#be123c" : "#b45309"};">${r.currentBalance.toLocaleString()} ${escapeHtml(r.unit)}</td>
-          <td style="padding:8px 8px;text-align:right;font-family:monospace;color:#475569;">${r.minStock.toLocaleString()}</td>
-          <td style="padding:8px 8px;text-align:right;font-family:monospace;font-weight:700;color:#0369a1;">${r.shortage.toLocaleString()}</td>
-        </tr>`;
+        <div style="margin-bottom:20px;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
+          <div style="background:#0f172a;color:#ffffff;padding:11px 16px;">
+            <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+              <tr>
+                <td style="font-size:14px;font-weight:800;color:#ffffff;">
+                  ${gIdx + 1}. Supplier: ${escapeHtml(grp.supplier)}
+                  ${groupSummaryBadges}
+                </td>
+                <td style="text-align:right;font-size:12px;color:#bae6fd;font-weight:700;white-space:nowrap;">
+                  รวม ${grp.rows.length.toLocaleString()} รายการ · ฿${grp.estimatedCost.toLocaleString()}
+                </td>
+              </tr>
+            </table>
+          </div>
+          ${
+            visibleRows.length > 0
+              ? `<div style="overflow-x:auto;">
+                  <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;">
+                    <thead>
+                      <tr style="background:#f1f5f9;color:#334155;font-size:11px;text-transform:uppercase;border-bottom:2px solid #cbd5e1;">
+                        <th style="padding:9px 6px;text-align:center;">#</th>
+                        <th style="padding:9px 8px;text-align:left;">บาร์โค้ด</th>
+                        <th style="padding:9px 8px;text-align:left;">ชื่อรายการสินค้า</th>
+                        <th style="padding:9px 8px;text-align:left;">ไลน์</th>
+                        <th style="padding:9px 8px;text-align:center;">สถานะ</th>
+                        <th style="padding:9px 8px;text-align:right;">คงเหลือ</th>
+                        <th style="padding:9px 8px;text-align:right;">Min</th>
+                        <th style="padding:9px 8px;text-align:right;">ขาด/ควรสั่ง</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${rowsHtml}
+                    </tbody>
+                  </table>
+                </div>`
+              : ""
+          }
+          ${
+            groupHidden > 0
+              ? `<div style="padding:8px 14px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;text-align:center;">
+                  ...และอีก ${groupHidden.toLocaleString()} รายการของ ${escapeHtml(grp.supplier)} (ตรวจสอบทั้งหมดได้ในระบบ)
+                </div>`
+              : ""
+          }
+        </div>`;
     })
     .join("");
 
@@ -353,15 +503,15 @@ export function buildAlertEmailContent(
   <div style="max-width:860px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #cbd5e1;">
     <div style="background:linear-gradient(135deg,#0f172a 0%,#0369a1 100%);padding:24px 28px;color:#ffffff;">
       <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#bae6fd;font-weight:700;">PASAYA ACCESSORIES STOCK ALERT</div>
-      <h1 style="margin:6px 0 4px 0;font-size:20px;font-weight:800;">แจ้งเตือนรายการสต็อกต้องสั่งซื้อ &amp; หมดสต็อก</h1>
+      <h1 style="margin:6px 0 4px 0;font-size:20px;font-weight:800;">แจ้งเตือนรายการสต็อกต้องสั่งซื้อ &amp; หมดสต็อก (แยกตาม Supplier)</h1>
       <div style="font-size:13px;color:#e2e8f0;">เรียนคุณ ${escapeHtml(schedule.employeeName)} · ${escapeHtml(bkk.thaiDateLabel)}</div>
     </div>
 
     <div style="padding:20px 28px;">
       <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:12px 16px;margin-bottom:18px;font-size:12px;color:#334155;">
         <div><strong>ส่วนงาน/ไลน์ที่ดูแล:</strong> ${escapeHtml(lineSummary)}</div>
-        <div style="margin-top:4px;"><strong>Supplier:</strong> ${escapeHtml(supplierSummary)}</div>
-        <div style="margin-top:4px;"><strong>เงื่อนไข:</strong> ${schedule.excludeOrdered ? "เฉพาะรายการที่ยังไม่ได้สั่งซื้อ" : "รวมทุกรายการที่เข้าเกณฑ์"}</div>
+        <div style="margin-top:4px;"><strong>Supplier:</strong> ${escapeHtml(supplierSummary)} (พบ ${supplierGroups.length.toLocaleString()} Supplier)</div>
+        <div style="margin-top:4px;"><strong>เงื่อนไข:</strong> ${schedule.excludeOrdered ? "เฉพาะรายการที่ยังไม่ได้สั่งซื้อ · ไม่รวมรายการที่ยกเลิก" : "รวมทุกรายการที่เข้าเกณฑ์ · ไม่รวมรายการที่ยกเลิก"}</div>
       </div>
 
       <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:20px;">
@@ -380,7 +530,7 @@ export function buildAlertEmailContent(
           </td>
           <td width="34%" style="padding-left:8px;">
             <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:12px;padding:14px;text-align:center;">
-              <div style="font-size:11px;color:#075985;font-weight:700;">รวมทั้งหมด / ประมาณการ</div>
+              <div style="font-size:11px;color:#075985;font-weight:700;">รวมทั้งหมด (${supplierGroups.length} Supplier)</div>
               <div style="font-size:22px;font-weight:900;color:#0369a1;margin-top:4px;">${totalCount.toLocaleString()} รายการ</div>
               <div style="font-size:11px;color:#0284c7;">฿${filtered.totalEstimatedCost.toLocaleString()}</div>
             </div>
@@ -390,25 +540,7 @@ export function buildAlertEmailContent(
 
       ${
         totalCount > 0
-          ? `<div style="overflow-x:auto;border:1px solid #e2e8f0;border-radius:12px;">
-              <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;">
-                <thead>
-                  <tr style="background:#f1f5f9;color:#334155;font-size:11px;text-transform:uppercase;border-bottom:2px solid #cbd5e1;">
-                    <th style="padding:10px 6px;text-align:center;">#</th>
-                    <th style="padding:10px 8px;text-align:left;">บาร์โค้ด</th>
-                    <th style="padding:10px 8px;text-align:left;">ชื่อรายการสินค้า</th>
-                    <th style="padding:10px 8px;text-align:left;">ไลน์ / Supplier</th>
-                    <th style="padding:10px 8px;text-align:center;">สถานะ</th>
-                    <th style="padding:10px 8px;text-align:right;">คงเหลือ</th>
-                    <th style="padding:10px 8px;text-align:right;">Min</th>
-                    <th style="padding:10px 8px;text-align:right;">ขาด/ควรสั่ง</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${tableRowsHtml}
-                </tbody>
-              </table>
-            </div>`
+          ? `${supplierOverviewHtml}${supplierTablesHtml}`
           : `<div style="padding:28px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;color:#065f46;font-weight:700;">
               ไม่พบรายการสินค้าหมดสต็อกหรือต้องสั่งซื้อในส่วนงานที่กำหนดในขณะนี้
             </div>`
@@ -417,7 +549,7 @@ export function buildAlertEmailContent(
       ${
         hiddenCount > 0
           ? `<div style="margin-top:12px;font-size:12px;color:#64748b;text-align:center;">
-              แสดง 150 รายการแรกที่เร่งด่วนที่สุด (ยังมีอีก ${hiddenCount.toLocaleString()} รายการ สามารถตรวจสอบทั้งหมดได้ในระบบ)
+              แสดง ${renderedRowCount.toLocaleString()} รายการแรก (ยังมีอีก ${hiddenCount.toLocaleString()} รายการ สามารถตรวจสอบทั้งหมดได้ในระบบ)
             </div>`
           : ""
       }
@@ -444,15 +576,26 @@ export function buildAlertEmailContent(
     `แจ้งเตือนรายการสต็อกต้องสั่งซื้อ & หมดสต็อก (${bkk.thaiDateLabel})`,
     `เรียนคุณ ${schedule.employeeName}`,
     `ส่วนงาน: ${lineSummary} | Supplier: ${supplierSummary}`,
-    `สรุป: หมดสต็อก ${outCount} รายการ, ต้องซื้อ ${buyCount} รายการ (รวม ${totalCount} รายการ)`,
+    `สรุป: หมดสต็อก ${outCount} รายการ, ต้องซื้อ ${buyCount} รายการ (รวม ${totalCount} รายการ จาก ${supplierGroups.length} Supplier)`,
     "",
-    ...displayRows.slice(0, 50).map(
-      (r, i) =>
-        `${i + 1}. [${r.alertType === "out" ? "หมดสต็อก" : "ต้องซื้อ"}] ${r.barcode} - ${r.name} (${r.line}) | คงเหลือ ${r.currentBalance} / Min ${r.minStock} ${r.unit} | ควรสั่ง ${r.shortage}`
-    ),
-    hiddenCount > 0 ? `...และอีก ${hiddenCount} รายการ` : "",
-    safeUrl ? `\nเปิดระบบ: ${safeUrl}` : "",
-  ].filter(Boolean);
+  ];
+
+  supplierGroups.forEach((grp, gIdx) => {
+    textLines.push(
+      `=== ${gIdx + 1}. Supplier: ${grp.supplier} (หมดสต็อก ${grp.outCount}, ต้องซื้อ ${grp.buyCount}, รวม ${grp.rows.length} รายการ) ===`
+    );
+    grp.rows.slice(0, 30).forEach((r, i) => {
+      textLines.push(
+        `  ${i + 1}. [${r.alertType === "out" ? "หมดสต็อก" : "ต้องซื้อ"}] ${r.barcode} - ${r.name} (${r.line}) | คงเหลือ ${r.currentBalance} / Min ${r.minStock} ${r.unit} | ควรสั่ง ${r.shortage}`
+      );
+    });
+    if (grp.rows.length > 30) {
+      textLines.push(`  ...และอีก ${grp.rows.length - 30} รายการ`);
+    }
+    textLines.push("");
+  });
+
+  if (safeUrl) textLines.push(`เปิดระบบ: ${safeUrl}`);
 
   return { subject, html, text: textLines.join("\n") };
 }
@@ -570,10 +713,109 @@ export async function deliverEmail(params: {
 export class EmailAlertStore {
   private schedulesFile: string;
   private logsFile: string;
+  private cancelledFile: string;
 
   constructor(private db: Firestore, dataDir: string) {
     this.schedulesFile = path.join(dataDir, "email_alert_schedules.json");
     this.logsFile = path.join(dataDir, "email_alert_logs.json");
+    this.cancelledFile = path.join(dataDir, "cancelled_items.json");
+  }
+
+  private getCancelledDocId(barcode: string): string {
+    const clean = String(barcode || "").trim();
+    if (!clean) return "unknown_barcode";
+    return clean.replace(/\//g, "_SLASH_");
+  }
+
+  async getCancelledItems(): Promise<CancelledItem[]> {
+    const map = new Map<string, CancelledItem>();
+
+    if (fs.existsSync(this.cancelledFile)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.cancelledFile, "utf-8"));
+        if (Array.isArray(raw)) {
+          for (const item of raw) {
+            if (item && item.barcode && item.isCancelled) {
+              map.set(String(item.barcode).trim().toLowerCase(), item as CancelledItem);
+            }
+          }
+        }
+      } catch (e) {
+        console.warn("Failed reading local cancelled items:", e);
+      }
+    }
+
+    try {
+      const snap = await getDocs(collection(this.db, "cancelledItems"));
+      const freshList: CancelledItem[] = [];
+      snap.docs.forEach((d) => {
+        const data = d.data() as CancelledItem;
+        if (data && data.barcode && data.isCancelled) {
+          freshList.push(data);
+        }
+      });
+      try {
+        fs.writeFileSync(this.cancelledFile, JSON.stringify(freshList, null, 2), "utf-8");
+      } catch {}
+      return freshList;
+    } catch (err) {
+      console.warn("Could not load cancelledItems from Firestore:", err);
+    }
+
+    return Array.from(map.values());
+  }
+
+  async getCancelledBarcodeSet(): Promise<Set<string>> {
+    const list = await this.getCancelledItems();
+    const set = new Set<string>();
+    for (const item of list) {
+      if (item && item.isCancelled && item.barcode) {
+        set.add(String(item.barcode).trim().toLowerCase());
+      }
+    }
+    return set;
+  }
+
+  async setCancelledItem(entry: CancelledItem): Promise<CancelledItem> {
+    const cleanBarcode = String(entry.barcode || "").trim();
+    const key = cleanBarcode.toLowerCase();
+    const cleanEntry: CancelledItem = {
+      barcode: cleanBarcode,
+      name: entry.name ? String(entry.name).slice(0, 240) : "",
+      isCancelled: Boolean(entry.isCancelled),
+      reason: entry.reason ? String(entry.reason).slice(0, 240) : "",
+      cancelledBy: entry.cancelledBy ? String(entry.cancelledBy).slice(0, 120) : "",
+      updatedAt: entry.updatedAt || new Date().toISOString(),
+    };
+
+    // Update local disk cache
+    try {
+      let existing: CancelledItem[] = [];
+      if (fs.existsSync(this.cancelledFile)) {
+        existing = JSON.parse(fs.readFileSync(this.cancelledFile, "utf-8")) || [];
+      }
+      const without = existing.filter(
+        (x) => String(x?.barcode || "").trim().toLowerCase() !== key
+      );
+      const next = cleanEntry.isCancelled ? [cleanEntry, ...without] : without;
+      fs.writeFileSync(this.cancelledFile, JSON.stringify(next, null, 2), "utf-8");
+    } catch (e) {
+      console.warn("Failed updating local cancelled items:", e);
+    }
+
+    // Update Firestore
+    try {
+      const ref = doc(this.db, "cancelledItems", this.getCancelledDocId(cleanBarcode));
+      if (cleanEntry.isCancelled) {
+        await setDoc(ref, cleanEntry);
+      } else {
+        await deleteDoc(ref);
+      }
+    } catch (err) {
+      console.warn("Failed syncing cancelledItem to Firestore:", err);
+    }
+
+    return cleanEntry;
   }
 
   async getSchedules(): Promise<EmailAlertSchedule[]> {

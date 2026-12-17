@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef, useState, useEffect, useCallback } from "react";
 import {
   LayoutDashboard,
   Package,
@@ -18,6 +18,8 @@ import {
   Sparkles,
   Calendar,
   Mail,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import type { Employee, NavTab } from "../types";
 import { canAccessTab } from "../utils/permissionUtils";
@@ -48,6 +50,71 @@ export const Navbar: React.FC<NavbarProps> = ({
   lowStockCount,
 }) => {
   const { theme } = useTheme();
+  const navRef = useRef<HTMLElement | null>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+
+  const updateScrollButtons = useCallback(() => {
+    const el = navRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    setCanScrollLeft(el.scrollLeft > 4);
+    setCanScrollRight(maxScroll - el.scrollLeft > 4);
+  }, []);
+
+  useEffect(() => {
+    const el = navRef.current;
+    if (!el) return;
+    updateScrollButtons();
+
+    const onScroll = () => updateScrollButtons();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", updateScrollButtons);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => updateScrollButtons());
+      ro.observe(el);
+    }
+
+    // Re-check after fonts/badges settle
+    const timer = window.setTimeout(updateScrollButtons, 150);
+
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", updateScrollButtons);
+      if (ro) ro.disconnect();
+      window.clearTimeout(timer);
+    };
+  }, [updateScrollButtons, currentUser.role, totalStock, lowStockCount]);
+
+  useEffect(() => {
+    const el = navRef.current;
+    if (!el) return;
+    const activeBtn = el.querySelector<HTMLButtonElement>(`#nav-tab-${activeTab}`);
+    if (activeBtn) {
+      activeBtn.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+    }
+    const t = window.setTimeout(updateScrollButtons, 280);
+    return () => window.clearTimeout(t);
+  }, [activeTab, updateScrollButtons]);
+
+  const scrollNavBy = (delta: number) => {
+    const el = navRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: "smooth" });
+  };
+
+  const handleNavWheel = (e: React.WheelEvent<HTMLElement>) => {
+    const el = navRef.current;
+    if (!el) return;
+    if (el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      e.preventDefault();
+      el.scrollLeft += e.deltaY;
+      updateScrollButtons();
+    }
+  };
 
   const allNavItems: Array<{
     id: NavTab;
@@ -86,11 +153,6 @@ export const Navbar: React.FC<NavbarProps> = ({
       badge: lowStockCount > 0 ? lowStockCount : undefined,
     },
     {
-      id: "emailAlerts",
-      label: "แจ้งเตือนอีเมล",
-      icon: Mail,
-    },
-    {
       id: "forecast",
       label: "พยากรณ์สั่งซื้อ (Forecast)",
       icon: TrendingUp,
@@ -107,6 +169,11 @@ export const Navbar: React.FC<NavbarProps> = ({
       id: "employees",
       label: "พนักงาน & สิทธิ์",
       icon: Users,
+    },
+    {
+      id: "emailAlerts",
+      label: "แจ้งเตือนอีเมล",
+      icon: Mail,
     },
     {
       id: "backup",
@@ -237,53 +304,90 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
 
-        {/* Tab navigation */}
-        <nav className="flex space-x-1.5 overflow-x-auto py-2.5 scrollbar-none">
-          {navItems.map((item) => {
-            const hasPerm = canAccessTab(currentUser, item.id);
-            const isActive = activeTab === item.id;
-            const Icon = item.icon;
-
-            return (
+        {/* Tab navigation with smooth left/right scroll controls */}
+        <div className="relative flex items-center">
+          {/* Left scroll button */}
+          {canScrollLeft && (
+            <div className="absolute left-0 top-0 bottom-0 z-20 flex items-center pr-4 bg-gradient-to-r from-white/95 via-white/85 to-transparent">
               <button
-                key={item.id}
-                id={`nav-tab-${item.id}`}
-                onClick={() => {
-                  if (hasPerm) setActiveTab(item.id);
-                }}
-                disabled={!hasPerm}
-                className={`relative inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-2xl whitespace-nowrap transition-all duration-200 cursor-pointer ${
-                  isActive
-                    ? "bg-slate-900 text-white font-bold shadow-md shadow-slate-900/10 scale-[1.02]"
-                    : hasPerm
-                    ? "text-slate-600 hover:text-slate-900 hover:bg-white/80 active:scale-98"
-                    : "text-slate-300 cursor-not-allowed opacity-50"
-                }`}
+                type="button"
+                onClick={() => scrollNavBy(-280)}
+                className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 border border-slate-200/90 shadow-md flex items-center justify-center text-slate-700 hover:text-slate-950 transition cursor-pointer"
+                title="เลื่อนดูเมนูด้านซ้าย"
+                aria-label="เลื่อนเมนูไปทางซ้าย"
               >
-                <Icon
-                  className={`w-4 h-4 ${
-                    isActive ? "text-sky-300" : "text-slate-500"
-                  }`}
-                />
-                <span>{item.label}</span>
-                {item.badge !== undefined && item.badge > 0 && (
-                  <span
-                    className={`ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                      isActive
-                        ? "bg-white/20 text-white"
-                        : item.id === "alerts"
-                        ? "bg-rose-500 text-white animate-pulse"
-                        : "bg-slate-200/80 text-slate-700"
-                    }`}
-                  >
-                    {item.badge.toLocaleString()}
-                  </span>
-                )}
-                {!hasPerm && <Lock className="w-3 h-3 text-slate-400 ml-1" />}
+                <ChevronLeft className="w-4 h-4" />
               </button>
-            );
-          })}
-        </nav>
+            </div>
+          )}
+
+          <nav
+            ref={navRef}
+            onWheel={handleNavWheel}
+            className="flex items-center space-x-1.5 overflow-x-auto py-2.5 scroll-smooth w-full"
+            style={{ scrollbarWidth: "thin" }}
+          >
+            {navItems.map((item) => {
+              const hasPerm = canAccessTab(currentUser, item.id);
+              const isActive = activeTab === item.id;
+              const Icon = item.icon;
+
+              return (
+                <button
+                  key={item.id}
+                  id={`nav-tab-${item.id}`}
+                  onClick={() => {
+                    if (hasPerm) setActiveTab(item.id);
+                  }}
+                  disabled={!hasPerm}
+                  className={`relative shrink-0 inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-2xl whitespace-nowrap transition-all duration-200 cursor-pointer ${
+                    isActive
+                      ? "bg-slate-900 text-white font-bold shadow-md shadow-slate-900/10 scale-[1.02]"
+                      : hasPerm
+                      ? "text-slate-600 hover:text-slate-900 hover:bg-white/80 active:scale-98"
+                      : "text-slate-300 cursor-not-allowed opacity-50"
+                  }`}
+                >
+                  <Icon
+                    className={`w-4 h-4 ${
+                      isActive ? "text-sky-300" : "text-slate-500"
+                    }`}
+                  />
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span
+                      className={`ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                        isActive
+                          ? "bg-white/20 text-white"
+                          : item.id === "alerts"
+                          ? "bg-rose-500 text-white animate-pulse"
+                          : "bg-slate-200/80 text-slate-700"
+                      }`}
+                    >
+                      {item.badge.toLocaleString()}
+                    </span>
+                  )}
+                  {!hasPerm && <Lock className="w-3 h-3 text-slate-400 ml-1" />}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right scroll button */}
+          {canScrollRight && (
+            <div className="absolute right-0 top-0 bottom-0 z-20 flex items-center pl-4 bg-gradient-to-l from-white/95 via-white/85 to-transparent">
+              <button
+                type="button"
+                onClick={() => scrollNavBy(280)}
+                className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 border border-slate-200/90 shadow-md flex items-center justify-center text-slate-700 hover:text-slate-950 transition cursor-pointer"
+                title="เลื่อนดูเมนูด้านขวา"
+                aria-label="เลื่อนเมนูไปทางขวา"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

@@ -2,9 +2,9 @@ import "dotenv/config";
 import express from "express";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import zlib from "zlib";
 import crypto from "crypto";
-import { createServer as createViteServer } from "vite";
 import Papa from "papaparse";
 import type {
   StockItem,
@@ -27,17 +27,38 @@ import {
   getSenderStatus,
   isValidEmail,
   parseSendTimeToMinutes,
-} from "./server/emailAlertService";
+} from "./server/emailAlertService.js";
 
 try {
   setLogLevel("error");
 } catch {}
 
-const firebaseConfig = JSON.parse(fs.readFileSync('./firebase-applet-config.json', 'utf8'));
+const IS_VERCEL = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+
+const FALLBACK_FIREBASE_CONFIG = {
+  projectId: "gen-lang-client-0654376496",
+  appId: "1:959237168719:web:728bb043a779a43a8c943a",
+  apiKey: "AIzaSyB7emkY7yQjWf7rWt_vblXe_VcHCHskNmc",
+  authDomain: "gen-lang-client-0654376496.firebaseapp.com",
+  firestoreDatabaseId: "ai-studio-supplieraccessor-a00a7d4e-7cb1-4ba9-aa1f-4df7ed9106f0",
+  storageBucket: "gen-lang-client-0654376496.firebasestorage.app",
+  messagingSenderId: "959237168719",
+};
+
+let firebaseConfig = FALLBACK_FIREBASE_CONFIG;
+try {
+  const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+  if (fs.existsSync(cfgPath)) {
+    firebaseConfig = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  }
+} catch {
+  firebaseConfig = FALLBACK_FIREBASE_CONFIG;
+}
+
 const appFirebase = initializeApp(firebaseConfig);
 const db = getFirestore(appFirebase, firebaseConfig.firestoreDatabaseId);
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 app.disable("x-powered-by");
 app.use(express.json({ limit: "10mb" }));
 
@@ -63,15 +84,17 @@ interface RateLimitRecord {
 }
 const ipRateLimits = new Map<string, RateLimitRecord>();
 
-// Clean up stale rate limits every 5 minutes
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, record] of ipRateLimits.entries()) {
-    if (now > record.resetTime) {
-      ipRateLimits.delete(ip);
+// Clean up stale rate limits every 5 minutes (long-running server only)
+if (!IS_VERCEL) {
+  setInterval(() => {
+    const now = Date.now();
+    for (const [ip, record] of ipRateLimits.entries()) {
+      if (now > record.resetTime) {
+        ipRateLimits.delete(ip);
+      }
     }
-  }
-}, 5 * 60 * 1000);
+  }, 5 * 60 * 1000);
+}
 
 const rateLimiter = (maxRequests = 200, windowMs = 60 * 1000) => {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -123,8 +146,10 @@ const STOCK_SHEET_URL =
 const TRANSACTIONS_SHEET_URL =
   "https://docs.google.com/spreadsheets/d/e/2PACX-1vS9Fm4Y7_BJZcpoolwOFQD6u0Exz4DdbKuFeV5oSjEsL9Pe_P560uyN0bSw522woUtA-JCbsCHJQ5eU/pub?gid=0&single=true&output=csv";
 
-// Data directory for persistent storage across deploys and sessions
-const DATA_DIR = path.join(process.cwd(), "data");
+// Data directory for persistent storage (use /tmp on Vercel read-only filesystem)
+const DATA_DIR = IS_VERCEL
+  ? path.join(os.tmpdir(), "pasaya-stock-data")
+  : path.join(process.cwd(), "data");
 if (!fs.existsSync(DATA_DIR)) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -983,11 +1008,13 @@ async function fetchAndParseSheets(force = false): Promise<SheetsSyncData> {
   return activeRefreshPromise;
 }
 
-// Pre-warm Google Sheets cache in the background on startup and keep warm every 90 seconds
-fetchAndParseSheets(true).catch((e) => console.warn("Initial background sheets warm-up failed:", e));
-setInterval(() => {
-  fetchAndParseSheets(true).catch((e) => console.warn("Background sheets refresh failed:", e));
-}, 90 * 1000);
+// Pre-warm Google Sheets cache in the background on startup (long-running server only)
+if (!IS_VERCEL) {
+  fetchAndParseSheets(true).catch((e) => console.warn("Initial background sheets warm-up failed:", e));
+  setInterval(() => {
+    fetchAndParseSheets(true).catch((e) => console.warn("Background sheets refresh failed:", e));
+  }, 90 * 1000);
+}
 
 // ---------------- API Routes ----------------
 
@@ -1403,11 +1430,15 @@ async function dispatchScheduleEmail(
 }> {
   const bkk = getBangkokTime();
   const syncData = await fetchAndParseSheets(false);
-  const orderStatuses = await getStoredOrderStatus();
+  const [orderStatuses, cancelledBarcodes] = await Promise.all([
+    getStoredOrderStatus(),
+    emailAlertStore.getCancelledBarcodeSet(),
+  ]);
   const filtered = filterAlertItemsForSchedule(
     syncData.stockItems || [],
     orderStatuses || [],
-    schedule
+    schedule,
+    cancelledBarcodes
   );
 
   const outOfStockCount = filtered.outOfStock.length;
@@ -1579,14 +1610,16 @@ async function runDueEmailAlerts(): Promise<{
   }
 }
 
-// Check scheduled email alerts every 60 seconds (Thailand time Asia/Bangkok)
-setInterval(() => {
-  const status = getSenderStatus();
-  if (!status.configured) return;
-  runDueEmailAlerts().catch((err) => {
-    console.warn("Scheduled email alerts tick failed:", err);
-  });
-}, 60 * 1000);
+// Check scheduled email alerts every 60 seconds (long-running server; Vercel uses Cron in vercel.json)
+if (!IS_VERCEL) {
+  setInterval(() => {
+    const status = getSenderStatus();
+    if (!status.configured) return;
+    runDueEmailAlerts().catch((err) => {
+      console.warn("Scheduled email alerts tick failed:", err);
+    });
+  }, 60 * 1000);
+}
 
 app.get("/api/email-alerts/status", rateLimiter(120), (_req, res) => {
   res.json({ success: true, status: getSenderStatus() });
@@ -1792,11 +1825,15 @@ app.post("/api/email-alerts/preview", rateLimiter(40), async (req, res) => {
     };
 
     const syncData = await fetchAndParseSheets(false);
-    const orderStatuses = await getStoredOrderStatus();
+    const [orderStatuses, cancelledBarcodes] = await Promise.all([
+      getStoredOrderStatus(),
+      emailAlertStore.getCancelledBarcodeSet(),
+    ]);
     const filtered = filterAlertItemsForSchedule(
       syncData.stockItems || [],
       orderStatuses || [],
-      draftSchedule
+      draftSchedule,
+      cancelledBarcodes
     );
     const content = buildAlertEmailContent(
       draftSchedule,
@@ -1850,7 +1887,7 @@ app.post("/api/email-alerts/send-test", rateLimiter(15), async (req, res) => {
   }
 });
 
-app.post("/api/email-alerts/run-due", rateLimiter(10), async (req, res) => {
+const handleRunDueEmailAlerts: express.RequestHandler = async (req, res) => {
   try {
     const cronOk = hasValidCronBearer(req);
     const caller = cronOk ? null : await resolveCallerEmployee(req);
@@ -1863,7 +1900,11 @@ app.post("/api/email-alerts/run-due", rateLimiter(10), async (req, res) => {
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
-});
+};
+
+// Support both GET (Vercel Cron) and POST (Manual trigger / external cron)
+app.get("/api/email-alerts/run-due", rateLimiter(10), handleRunDueEmailAlerts);
+app.post("/api/email-alerts/run-due", rateLimiter(10), handleRunDueEmailAlerts);
 
 app.get("/api/email-alerts/logs", rateLimiter(100), async (req, res) => {
   try {
@@ -1881,10 +1922,42 @@ app.get("/api/email-alerts/logs", rateLimiter(100), async (req, res) => {
   }
 });
 
+// Cancelled / Discontinued Items (Excluded from Alerts & Email Notifications)
+app.get("/api/cancelled-items", rateLimiter(120), async (_req, res) => {
+  try {
+    const items = await emailAlertStore.getCancelledItems();
+    res.json({ success: true, items });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/cancelled-items", rateLimiter(60), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const barcode = sanitizeText(body.barcode);
+    if (!barcode) {
+      return res.status(400).json({ success: false, error: "กรุณาระบุบาร์โค้ดสินค้า" });
+    }
+    const saved = await emailAlertStore.setCancelledItem({
+      barcode,
+      name: sanitizeText(body.name || ""),
+      isCancelled: Boolean(body.isCancelled),
+      reason: sanitizeText(body.reason || ""),
+      cancelledBy: sanitizeText(body.cancelledBy || ""),
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({ success: true, item: saved });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // ---------------- Vite Middleware & Startup ----------------
 
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -1903,4 +1976,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!IS_VERCEL) {
+  startServer();
+}
+
+export default app;

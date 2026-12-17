@@ -260,6 +260,15 @@ export interface OrderStatus {
   updatedAt: string;
 }
 
+export interface CancelledItem {
+  barcode: string;
+  name?: string;
+  isCancelled: boolean;
+  reason?: string;
+  cancelledBy?: string;
+  updatedAt: string;
+}
+
 export interface EmailAlertSchedule {
   id: string;
   employeeId: string;

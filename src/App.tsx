@@ -20,9 +20,16 @@ import {
   saveTransactionOnline,
   fetchEmployeesOnline,
   saveEmployeesOnline,
+  syncCancelledItemOnline,
 } from "./api";
 import {
+  db,
   employeesCol,
+  cancelledItemsCol,
+  doc,
+  setDoc,
+  deleteDoc,
+  getOrderStatusDocId,
   onSnapshot,
   handleFirestoreError,
   OperationType,
@@ -35,6 +42,7 @@ import type {
   BackupEntry,
   NavTab,
   PurchaseOrderItem,
+  CancelledItem,
 } from "./types";
 import { INITIAL_EMPLOYEES } from "./data/defaultEmployees";
 import {
@@ -251,6 +259,18 @@ export default function App() {
     type: "in" | "out";
   } | null>(null);
 
+  // Discontinued / Cancelled items (real-time synced from Firestore across all devices)
+  const [cancelledItemsMap, setCancelledItemsMap] = useState<Map<string, CancelledItem>>(
+    () => new Map()
+  );
+  const cancelledBarcodeSet = useMemo(() => {
+    const set = new Set<string>();
+    cancelledItemsMap.forEach((entry, key) => {
+      if (entry.isCancelled) set.add(key);
+    });
+    return set;
+  }, [cancelledItemsMap]);
+
   // Purchase Order cross-tab creation payload
   const [initialNewOrder, setInitialNewOrder] = useState<{
     items: PurchaseOrderItem[];
@@ -417,6 +437,24 @@ export default function App() {
       }
     );
 
+    // 4. Real-time live listener for cancelled/discontinued items from Cloud Firestore
+    const unsubscribeCancelled = onSnapshot(
+      cancelledItemsCol,
+      (snapshot) => {
+        const nextMap = new Map<string, CancelledItem>();
+        snapshot.docs.forEach((docSnap) => {
+          const data = docSnap.data() as CancelledItem;
+          if (data && data.barcode && data.isCancelled) {
+            nextMap.set(String(data.barcode).trim().toLowerCase(), data);
+          }
+        });
+        setCancelledItemsMap(nextMap);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, "cancelledItems");
+      }
+    );
+
     // Periodic background sync (every 90s, silent & zero-flicker)
     const sheetsTimer = setInterval(() => {
       performSync(false, true);
@@ -429,6 +467,7 @@ export default function App() {
     return () => {
       isMounted = false;
       unsubscribeEmps();
+      unsubscribeCancelled();
       clearInterval(sheetsTimer);
       clearInterval(empTimer);
     };
@@ -476,6 +515,52 @@ export default function App() {
     }
     showToast("บันทึกข้อมูลพนักงานเรียบร้อยแล้ว (ซิงค์ทุกเครื่อง)");
   };
+
+  // Mark or unmark a stock item as Cancelled / Discontinued (excluded from alerts & email notifications)
+  const handleToggleCancelItem = useCallback(
+    async (item: StockItem, isCancelled: boolean, reason = "") => {
+      const cleanBarcode = String(item.barcode || "").trim();
+      if (!cleanBarcode) return;
+      const key = cleanBarcode.toLowerCase();
+      const nowIso = new Date().toISOString();
+
+      const entry: CancelledItem = {
+        barcode: cleanBarcode,
+        name: String(item.name || "").slice(0, 240),
+        isCancelled,
+        reason: String(reason || "").slice(0, 240),
+        cancelledBy: String(currentUser?.name || "").slice(0, 120),
+        updatedAt: nowIso,
+      };
+
+      // Optimistic local state update
+      setCancelledItemsMap((prev) => {
+        const next = new Map(prev);
+        if (isCancelled) next.set(key, entry);
+        else next.delete(key);
+        return next;
+      });
+
+      try {
+        const ref = doc(db, "cancelledItems", getOrderStatusDocId(cleanBarcode));
+        if (isCancelled) {
+          await setDoc(ref, entry);
+        } else {
+          await deleteDoc(ref);
+        }
+        syncCancelledItemOnline(entry).catch(() => {});
+        showToast(
+          isCancelled
+            ? `กำหนด "${item.name || cleanBarcode}" เป็นสินค้ายกเลิกแล้ว (ซ่อนจากการแจ้งเตือน)`
+            : `นำ "${item.name || cleanBarcode}" กลับเข้าสู่รายการแจ้งเตือนแล้ว`
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, "cancelledItems");
+        showToast("ไม่สามารถบันทึกสถานะยกเลิกสินค้าได้ กรุณาลองใหม่", "error");
+      }
+    },
+    [currentUser]
+  );
 
   // Quick action from table or modal to record movement (With strict permission check)
   const handleQuickMove = (item: StockItem, type: "in" | "out") => {
@@ -642,12 +727,14 @@ export default function App() {
     let count = 0;
     for (let i = 0; i < scopedItems.length; i++) {
       const it = scopedItems[i];
+      const bKey = String(it.barcode || "").trim().toLowerCase();
+      if (bKey && cancelledBarcodeSet.has(bKey)) continue;
       if ((it.currentBalance ?? 0) <= (it.minStock ?? 0) && (it.minStock ?? 0) > 0) {
         count++;
       }
     }
     return count;
-  }, [scopedItems]);
+  }, [scopedItems, cancelledBarcodeSet]);
 
   const handleLoginSuccess = (
     emp: Employee,
@@ -798,6 +885,8 @@ export default function App() {
               onQuickMove={handleQuickMove}
               categories={uniqueCategories}
               lines={uniqueLines}
+              cancelledBarcodeSet={cancelledBarcodeSet}
+              onToggleCancelItem={handleToggleCancelItem}
             />
           )}
 
@@ -833,6 +922,9 @@ export default function App() {
               onCreatePurchaseOrder={handleCreatePurchaseOrder}
               onNavigateToMonthly={() => setActiveTab("monthlyUsage")}
               onNavigateToEmailAlerts={() => setActiveTab("emailAlerts")}
+              cancelledBarcodeSet={cancelledBarcodeSet}
+              cancelledItemsMap={cancelledItemsMap}
+              onToggleCancelItem={handleToggleCancelItem}
             />
           )}
 
@@ -844,6 +936,7 @@ export default function App() {
               availableLines={allUniqueLines}
               availableSuppliers={allUniqueSuppliers}
               onRefreshEmployees={syncEmployees}
+              cancelledBarcodeSet={cancelledBarcodeSet}
             />
           )}
 
@@ -857,6 +950,7 @@ export default function App() {
               onSelectItem={(item) => setSelectedDetailItem(item)}
               onQuickMove={handleQuickMove}
               onCreatePurchaseOrder={handleCreatePurchaseOrder}
+              cancelledBarcodeSet={cancelledBarcodeSet}
             />
           )}
 
@@ -928,6 +1022,13 @@ export default function App() {
           onClose={() => setSelectedDetailItem(null)}
           transactions={scopedTransactions}
           onQuickMove={handleQuickMove}
+          isCancelled={cancelledBarcodeSet.has(
+            String(selectedDetailItem.barcode || "").trim().toLowerCase()
+          )}
+          cancelledInfo={cancelledItemsMap.get(
+            String(selectedDetailItem.barcode || "").trim().toLowerCase()
+          )}
+          onToggleCancelItem={handleToggleCancelItem}
         />
       )}
     </div>

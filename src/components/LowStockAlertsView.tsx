@@ -24,6 +24,9 @@ import {
   Calendar,
   AlertCircle,
   Mail,
+  Ban,
+  RotateCcw,
+  X,
 } from "lucide-react";
 import type {
   StockItem,
@@ -31,6 +34,7 @@ import type {
   OrderStatus,
   Transaction,
   PurchaseOrderItem,
+  CancelledItem,
 } from "../types";
 import { exportToExcel, exportToCSV } from "../utils/exportUtils";
 import { hasPermission } from "../utils/permissionUtils";
@@ -53,6 +57,9 @@ interface LowStockAlertsViewProps {
   ) => void;
   onNavigateToMonthly?: () => void;
   onNavigateToEmailAlerts?: () => void;
+  cancelledBarcodeSet?: Set<string>;
+  cancelledItemsMap?: Map<string, CancelledItem>;
+  onToggleCancelItem?: (item: StockItem, isCancelled: boolean) => void;
 }
 
 type LowStockSortField =
@@ -80,6 +87,9 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
   onCreatePurchaseOrder,
   onNavigateToMonthly,
   onNavigateToEmailAlerts,
+  cancelledBarcodeSet,
+  cancelledItemsMap,
+  onToggleCancelItem,
 }) => {
   const canReceive = hasPermission(currentUser, "receive");
   const canExport = hasPermission(currentUser, "importExport");
@@ -98,6 +108,8 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
 
   const [orderStatuses, setOrderStatuses] = useState<OrderStatus[]>([]);
   const [filterOrderStatus, setFilterOrderStatus] = useState<"all" | "ordered" | "not_ordered">("all");
+  const [showCancelledModal, setShowCancelledModal] = useState<boolean>(false);
+  const [cancelledSearch, setCancelledSearch] = useState<string>("");
 
   const [visibleCount, setVisibleCount] = useState<number>(INITIAL_BATCH);
   const [showAllDirectly, setShowAllDirectly] = useState<boolean>(false);
@@ -317,23 +329,41 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
   // WeakMap-cached monthly burn rate per SKU from transactions
   const { burnRateMap } = useMemo(() => computeBurnRateData(transactions), [transactions]);
 
-  // Low stock items according to selected criteria
+  // Cancelled stock items in current scope (for management modal)
+  const cancelledStockList = useMemo(() => {
+    if (!cancelledBarcodeSet || cancelledBarcodeSet.size === 0) return [];
+    const list: Array<{ item: StockItem; info?: CancelledItem }> = [];
+    for (const it of items) {
+      const bKey = String(it.barcode || "").trim().toLowerCase();
+      if (bKey && cancelledBarcodeSet.has(bKey)) {
+        list.push({ item: it, info: cancelledItemsMap?.get(bKey) });
+      }
+    }
+    return list;
+  }, [items, cancelledBarcodeSet, cancelledItemsMap]);
+
+  // Low stock items according to selected criteria (excluding cancelled items)
   const lowStockItems = useMemo(() => {
-    if (alertCriteria === "includeZero") {
-      return items.filter(
-        (it) =>
+    return items.filter((it) => {
+      const bKey = String(it.barcode || "").trim().toLowerCase();
+      if (bKey && cancelledBarcodeSet?.has(bKey)) return false;
+      if (alertCriteria === "includeZero") {
+        return (
           (it.currentBalance ?? 0) <= 0 ||
           ((it.currentBalance ?? 0) <= (it.minStock ?? 0) && (it.minStock ?? 0) > 0)
-      );
-    }
-    return items.filter(
-      (it) => (it.currentBalance ?? 0) <= (it.minStock ?? 0) && (it.minStock ?? 0) > 0
-    );
-  }, [items, alertCriteria]);
+        );
+      }
+      return (it.currentBalance ?? 0) <= (it.minStock ?? 0) && (it.minStock ?? 0) > 0;
+    });
+  }, [items, alertCriteria, cancelledBarcodeSet]);
 
   const outOfStockZeroMinCount = useMemo(() => {
-    return items.filter((it) => (it.currentBalance ?? 0) <= 0 && (it.minStock ?? 0) <= 0).length;
-  }, [items]);
+    return items.filter((it) => {
+      const bKey = String(it.barcode || "").trim().toLowerCase();
+      if (bKey && cancelledBarcodeSet?.has(bKey)) return false;
+      return (it.currentBalance ?? 0) <= 0 && (it.minStock ?? 0) <= 0;
+    }).length;
+  }, [items, cancelledBarcodeSet]);
 
   const uniqueCategories = useMemo(() => {
     const set = new Set<string>();
@@ -695,6 +725,17 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onToggleCancelItem && (
+            <button
+              type="button"
+              onClick={() => setShowCancelledModal(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white shadow-sm transition cursor-pointer"
+              title="ดูและกู้คืนรายการสินค้าที่ถูกกำหนดเป็นยกเลิกแล้ว"
+            >
+              <Ban className="w-4 h-4 text-slate-300" />
+              <span>สินค้ายกเลิกแล้ว ({cancelledStockList.length})</span>
+            </button>
+          )}
           {onNavigateToEmailAlerts && (
             <button
               onClick={onNavigateToEmailAlerts}
@@ -1294,21 +1335,33 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
                       </td>
 
                       <td className="p-3 text-center" onClick={(e) => e.stopPropagation()}>
-                        {canReceive ? (
-                          <button
-                            onClick={() => onQuickMove(it, "in")}
-                            className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer"
-                          >
-                            + รับเข้า
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => onSelectItem(it)}
-                            className="px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 transition cursor-pointer"
-                          >
-                            ดูข้อมูล
-                          </button>
-                        )}
+                        <div className="flex items-center justify-center gap-1.5">
+                          {canReceive ? (
+                            <button
+                              onClick={() => onQuickMove(it, "in")}
+                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer whitespace-nowrap"
+                            >
+                              + รับเข้า
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => onSelectItem(it)}
+                              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 transition cursor-pointer whitespace-nowrap"
+                            >
+                              ดูข้อมูล
+                            </button>
+                          )}
+                          {onToggleCancelItem && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleCancelItem(it, true)}
+                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-rose-100 text-slate-500 hover:text-rose-700 transition cursor-pointer"
+                              title="กำหนดเป็นสินค้ายกเลิก เพื่อซ่อนจากการแจ้งเตือนและอีเมล"
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1369,6 +1422,108 @@ export const LowStockAlertsView: React.FC<LowStockAlertsViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Cancelled Items Management Modal */}
+      {showCancelledModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowCancelledModal(false)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-3xl w-full max-h-[82vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Ban className="w-5 h-5 text-slate-300" />
+                <div>
+                  <h3 className="text-sm font-bold">
+                    รายการสินค้าที่กำหนดเป็น &quot;ยกเลิกแล้ว&quot; ({cancelledStockList.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-300">
+                    รายการเหล่านี้จะไม่แสดงในหน้าเตือนสั่งซื้อ หน้าพยากรณ์ และจะไม่ถูกส่งในอีเมลแจ้งเตือน
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCancelledModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-slate-100">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cancelledSearch}
+                  onChange={(e) => setCancelledSearch(e.target.value)}
+                  placeholder="ค้นหาบาร์โค้ด ชื่อสินค้า ไลน์ หรือ Supplier ในรายการที่ยกเลิก..."
+                  className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4">
+              {cancelledStockList.length === 0 ? (
+                <div className="text-center py-10 text-xs text-slate-400">
+                  ยังไม่มีรายการสินค้าที่ถูกยกเลิก — คุณสามารถกดปุ่มไอคอน 🚫 ที่แถวสินค้า หรือเปิดรายละเอียดสินค้าเพื่อกำหนดเป็นยกเลิกได้ทันที
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                  {cancelledStockList
+                    .filter(({ item }) => {
+                      const q = cancelledSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        String(item.barcode || "").toLowerCase().includes(q) ||
+                        String(item.name || "").toLowerCase().includes(q) ||
+                        String(item.line || "").toLowerCase().includes(q) ||
+                        String(item.supplier || "").toLowerCase().includes(q)
+                      );
+                    })
+                    .map(({ item, info }) => (
+                      <div
+                        key={item.id || item.barcode}
+                        className="p-3 bg-white hover:bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded">
+                              {item.barcode}
+                            </span>
+                            <span className="font-semibold text-slate-800 truncate">
+                              {item.name}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-1">
+                            ไลน์: {item.line || "-"} · Supplier: {item.supplier || "-"} · คงเหลือ:{" "}
+                            {(item.currentBalance ?? 0).toLocaleString()} {item.unit}
+                            {info?.cancelledBy ? ` · ยกเลิกโดย ${info.cancelledBy}` : ""}
+                          </div>
+                        </div>
+
+                        {onToggleCancelItem && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleCancelItem(item, false)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-700 text-white shadow-2xs transition cursor-pointer shrink-0"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>นำกลับเข้าแจ้งเตือน</span>
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -150,6 +150,20 @@
         "sentAt": { "type": "string" }
       },
       "required": ["id", "scheduleId", "recipientEmail", "status", "sentAt"]
+    },
+    "CancelledItem": {
+      "title": "CancelledItem",
+      "description": "Discontinued or cancelled stock items excluded from low-stock, forecast, and email alert notifications.",
+      "type": "object",
+      "properties": {
+        "barcode": { "type": "string", "maxLength": 120, "description": "Stock item barcode" },
+        "name": { "type": "string", "maxLength": 240, "description": "Stock item display name" },
+        "isCancelled": { "type": "boolean", "description": "Whether the item is marked as discontinued/cancelled" },
+        "reason": { "type": "string", "maxLength": 240, "description": "Optional cancellation note" },
+        "cancelledBy": { "type": "string", "maxLength": 120, "description": "Employee who cancelled the item" },
+        "updatedAt": { "type": "string", "maxLength": 64, "description": "ISO timestamp of last update" }
+      },
+      "required": ["barcode", "isCancelled", "updatedAt"]
     }
   },
   "firestore": {
@@ -184,6 +198,10 @@
     "/emailAlertLogs/{logId}": {
       "schema": { "$ref": "#/entities/EmailAlertLog" },
       "description": "Delivery history logs for automated and test stock alert emails."
+    },
+    "/cancelledItems/{itemKey}": {
+      "schema": { "$ref": "#/entities/CancelledItem" },
+      "description": "Discontinued or cancelled stock items excluded from low-stock and automated email alerts."
     }
   }
 }

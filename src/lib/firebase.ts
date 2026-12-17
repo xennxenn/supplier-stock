@@ -58,6 +58,7 @@ export const purchaseOrdersCol = collection(db, "purchaseOrders");
 export const appSettingsCol = collection(db, "appSettings");
 export const emailAlertSchedulesCol = collection(db, "emailAlertSchedules");
 export const emailAlertLogsCol = collection(db, "emailAlertLogs");
+export const cancelledItemsCol = collection(db, "cancelledItems");
 
 export enum OperationType {
   CREATE = "create",

@@ -48,6 +48,7 @@ interface EmailAlertsViewProps {
   availableLines: string[];
   availableSuppliers: string[];
   onRefreshEmployees?: () => Promise<void> | void;
+  cancelledBarcodeSet?: Set<string>;
 }
 
 const DAY_OPTIONS = [
@@ -96,6 +97,7 @@ export const EmailAlertsView: React.FC<EmailAlertsViewProps> = ({
   availableLines,
   availableSuppliers,
   onRefreshEmployees,
+  cancelledBarcodeSet,
 }) => {
   const canManageAll =
     currentUser.role === "admin" ||
@@ -196,6 +198,8 @@ export const EmailAlertsView: React.FC<EmailAlertsViewProps> = ({
         cfg.allowedLines.length > 0 && !cfg.allowedLines.includes("ALL");
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
+        const bKey = String(it.barcode || "").trim().toLowerCase();
+        if (bKey && cancelledBarcodeSet?.has(bKey)) continue;
         if (!isLineAllowed(it.line, cfg.allowedLines)) continue;
         if (!isSupplierAllowed(it.supplier, cfg.allowedSuppliers, hasLineScope)) continue;
         const bal = it.currentBalance ?? 0;
@@ -208,7 +212,7 @@ export const EmailAlertsView: React.FC<EmailAlertsViewProps> = ({
       }
       return { outCount, buyCount, total: outCount + buyCount };
     },
-    [items]
+    [items, cancelledBarcodeSet]
   );
 
   const scheduleByEmployeeId = useMemo(() => {

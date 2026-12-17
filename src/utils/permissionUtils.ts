@@ -1,5 +1,5 @@
 import type { Employee, PermissionKey, NavTab, StockItem, Transaction } from "../types";
-import { matchesLineMulti, matchesExactOrTokenMulti } from "./filterUtils";
+import { matchesLineMulti, matchesExactOrTokenMulti } from "./filterUtils.js";
 
 export const PERMISSION_DEFINITIONS: Array<{
   key: PermissionKey;

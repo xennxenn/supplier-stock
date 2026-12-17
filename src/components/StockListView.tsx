@@ -22,6 +22,8 @@ import {
   Boxes,
   TrendingDown,
   Calendar,
+  Ban,
+  RotateCcw,
 } from "lucide-react";
 import type { StockItem, Employee, Transaction } from "../types";
 import { exportToExcel, exportToCSV } from "../utils/exportUtils";
@@ -41,6 +43,8 @@ interface StockListViewProps {
   onQuickMove: (item: StockItem, type: "in" | "out") => void;
   categories: string[];
   lines: string[];
+  cancelledBarcodeSet?: Set<string>;
+  onToggleCancelItem?: (item: StockItem, isCancelled: boolean) => void;
 }
 
 type StockSortField =
@@ -64,6 +68,8 @@ export const StockListView: React.FC<StockListViewProps> = ({
   onQuickMove,
   categories,
   lines,
+  cancelledBarcodeSet,
+  onToggleCancelItem,
 }) => {
   const canReceive = hasPermission(currentUser, "receive");
   const canIssue = hasPermission(currentUser, "issue");
@@ -73,7 +79,9 @@ export const StockListView: React.FC<StockListViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [selectedLine, setSelectedLine] = useState("all");
   const [selectedSupplier, setSelectedSupplier] = useState("all");
-  const [stockStatusFilter, setStockStatusFilter] = useState<"all" | "low" | "out" | "ok">("all");
+  const [stockStatusFilter, setStockStatusFilter] = useState<
+    "all" | "low" | "out" | "ok" | "cancelled"
+  >("all");
   const [usageMonthsPeriod, setUsageMonthsPeriod] = useState<6 | 12 | 24 | 0>(12);
   const [sortField, setSortField] = useState<StockSortField>("barcode");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc");
@@ -144,17 +152,29 @@ export const StockListView: React.FC<StockListViewProps> = ({
       }
 
       // Status
-      if (stockStatusFilter === "low") {
-        if (item.currentBalance > item.minStock || item.currentBalance <= 0) return false;
+      const bKey = String(item.barcode || "").trim().toLowerCase();
+      const isCancelled = Boolean(bKey && cancelledBarcodeSet?.has(bKey));
+      if (stockStatusFilter === "cancelled") {
+        if (!isCancelled) return false;
+      } else if (stockStatusFilter === "low") {
+        if (isCancelled || item.currentBalance > item.minStock || item.currentBalance <= 0) return false;
       } else if (stockStatusFilter === "out") {
-        if (item.currentBalance > 0) return false;
+        if (isCancelled || item.currentBalance > 0) return false;
       } else if (stockStatusFilter === "ok") {
-        if (item.currentBalance <= item.minStock) return false;
+        if (isCancelled || item.currentBalance <= item.minStock) return false;
       }
 
       return true;
     });
-  }, [items, deferredSearch, selectedCategory, selectedLine, selectedSupplier, stockStatusFilter]);
+  }, [
+    items,
+    deferredSearch,
+    selectedCategory,
+    selectedLine,
+    selectedSupplier,
+    stockStatusFilter,
+    cancelledBarcodeSet,
+  ]);
 
   // Sort
   const sortedItems = useMemo(() => {
@@ -241,8 +261,22 @@ export const StockListView: React.FC<StockListViewProps> = ({
   }, [sortedItems]);
 
   const totalFilteredLowStock = useMemo(() => {
-    return sortedItems.filter((i) => i.currentBalance <= i.minStock && i.minStock > 0).length;
-  }, [sortedItems]);
+    return sortedItems.filter((i) => {
+      const bKey = String(i.barcode || "").trim().toLowerCase();
+      if (bKey && cancelledBarcodeSet?.has(bKey)) return false;
+      return i.currentBalance <= i.minStock && i.minStock > 0;
+    }).length;
+  }, [sortedItems, cancelledBarcodeSet]);
+
+  const totalCancelledInScope = useMemo(() => {
+    if (!cancelledBarcodeSet || cancelledBarcodeSet.size === 0) return 0;
+    let c = 0;
+    for (const it of items) {
+      const bKey = String(it.barcode || "").trim().toLowerCase();
+      if (bKey && cancelledBarcodeSet.has(bKey)) c++;
+    }
+    return c;
+  }, [items, cancelledBarcodeSet]);
 
   const totalFilteredAvgMonthlyOut = useMemo(() => {
     let sum = 0;
@@ -332,7 +366,9 @@ export const StockListView: React.FC<StockListViewProps> = ({
         parseFloat(((it.currentBalance || 0) * (it.unitCost || 0)).toFixed(2)),
         it.supplier || "",
         it.location || "",
-        it.currentBalance <= 0
+        cancelledBarcodeSet?.has(String(it.barcode || "").trim().toLowerCase())
+          ? "ยกเลิกแล้ว"
+          : it.currentBalance <= 0
           ? "หมดสต็อก"
           : it.currentBalance <= it.minStock
           ? "ต่ำกว่าเกณฑ์"
@@ -553,6 +589,17 @@ export const StockListView: React.FC<StockListViewProps> = ({
             >
               ปกติ
             </button>
+            <button
+              onClick={() => setStockStatusFilter("cancelled")}
+              className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer inline-flex items-center gap-1 ${
+                stockStatusFilter === "cancelled"
+                  ? "bg-slate-800 text-white font-bold"
+                  : "bg-slate-100 text-slate-700 border border-slate-300 hover:bg-slate-200"
+              }`}
+            >
+              <Ban className="w-3 h-3" />
+              ยกเลิกแล้ว ({totalCancelledInScope})
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -749,10 +796,12 @@ export const StockListView: React.FC<StockListViewProps> = ({
               ) : (
                 displayedItems.map((item, idx) => {
                   const globalIdx = idx + 1;
-                  const isLow = item.currentBalance <= item.minStock && item.minStock > 0;
-                  const isOut = item.currentBalance <= 0;
+                  const bKey = String(item.barcode || "").trim().toLowerCase();
+                  const isCancelled = Boolean(bKey && cancelledBarcodeSet?.has(bKey));
+                  const isLow = !isCancelled && item.currentBalance <= item.minStock && item.minStock > 0;
+                  const isOut = !isCancelled && item.currentBalance <= 0;
                   const totalVal = item.currentBalance * item.unitCost;
-                  const usageStats = itemUsageMap.get(item.barcode.trim().toLowerCase());
+                  const usageStats = itemUsageMap.get(bKey);
                   const avgMonthlyOut = usageStats?.avgMonthlyOut || 0;
                   const periodOut = usageStats?.periodOut || 0;
 
@@ -762,7 +811,11 @@ export const StockListView: React.FC<StockListViewProps> = ({
                       onClick={() => onSelectItem(item)}
                       onDoubleClick={() => onSelectItem(item)}
                       style={{ contentVisibility: "auto", containIntrinsicSize: "1px 48px" }}
-                      className="hover:bg-amber-50/40 transition cursor-pointer group"
+                      className={`transition cursor-pointer group ${
+                        isCancelled
+                          ? "bg-slate-50/90 text-slate-400 hover:bg-slate-100"
+                          : "hover:bg-amber-50/40"
+                      }`}
                     >
                       <td className="p-3 text-center text-slate-400 font-mono">
                         {globalIdx}
@@ -845,7 +898,11 @@ export const StockListView: React.FC<StockListViewProps> = ({
                         ฿{totalVal.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                       </td>
                       <td className="p-3 text-center">
-                        {isOut ? (
+                        {isCancelled ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-700">
+                            <Ban className="w-3 h-3" /> ยกเลิกแล้ว
+                          </span>
+                        ) : isOut ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800">
                             หมดสต็อก
                           </span>
@@ -877,6 +934,27 @@ export const StockListView: React.FC<StockListViewProps> = ({
                               title="ตัดจ่ายออก"
                             >
                               <Minus className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onToggleCancelItem && (
+                            <button
+                              onClick={() => onToggleCancelItem(item, !isCancelled)}
+                              className={`p-1.5 rounded-lg transition cursor-pointer ${
+                                isCancelled
+                                  ? "bg-sky-50 hover:bg-sky-100 text-sky-700"
+                                  : "bg-slate-100 hover:bg-slate-200 text-slate-600"
+                              }`}
+                              title={
+                                isCancelled
+                                  ? "นำกลับมาใช้งาน (เปิดแจ้งเตือน)"
+                                  : "กำหนดเป็นสินค้ายกเลิก (ไม่แสดงในการแจ้งเตือน)"
+                              }
+                            >
+                              {isCancelled ? (
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              ) : (
+                                <Ban className="w-3.5 h-3.5" />
+                              )}
                             </button>
                           )}
                           <button

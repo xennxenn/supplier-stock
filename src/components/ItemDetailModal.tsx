@@ -13,8 +13,10 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   TrendingDown,
+  Ban,
+  RotateCcw,
 } from "lucide-react";
-import type { StockItem, Transaction, Employee } from "../types";
+import type { StockItem, Transaction, Employee, CancelledItem } from "../types";
 import { hasPermission } from "../utils/permissionUtils";
 import { parseFlexibleDate } from "../utils/exportUtils";
 import { extractAllMonths, selectTargetMonths } from "../utils/usageUtils";
@@ -25,6 +27,9 @@ interface ItemDetailModalProps {
   onClose: () => void;
   transactions?: Transaction[];
   onQuickMove?: (item: StockItem, type: "in" | "out") => void;
+  isCancelled?: boolean;
+  cancelledInfo?: CancelledItem;
+  onToggleCancelItem?: (item: StockItem, isCancelled: boolean) => void;
 }
 
 export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
@@ -33,6 +38,9 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   onClose,
   transactions = [],
   onQuickMove,
+  isCancelled = false,
+  cancelledInfo,
+  onToggleCancelItem,
 }) => {
   const [copied, setCopied] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<"all" | "in" | "out">("all");
@@ -188,7 +196,9 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
           {/* Status banner */}
           <div
             className={`p-4 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
-              isOutOfStock
+              isCancelled
+                ? "bg-slate-100 border-slate-300 text-slate-700"
+                : isOutOfStock
                 ? "bg-rose-50 border-rose-200 text-rose-800"
                 : isLowStock
                 ? "bg-amber-50 border-amber-200 text-amber-800"
@@ -196,7 +206,9 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
             }`}
           >
             <div className="flex items-center gap-3">
-              {isOutOfStock || isLowStock ? (
+              {isCancelled ? (
+                <Ban className="w-5 h-5 text-slate-500" />
+              ) : isOutOfStock || isLowStock ? (
                 <AlertTriangle className="w-5 h-5 text-amber-600" />
               ) : (
                 <CheckCircle2 className="w-5 h-5 text-emerald-600" />
@@ -204,7 +216,9 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
               <div>
                 <div className="font-bold text-sm">
                   สถานะสต็อก:{" "}
-                  {isOutOfStock
+                  {isCancelled
+                    ? "ยกเลิกแล้ว (ไม่แสดงในการแจ้งเตือนสต็อกและอีเมล)"
+                    : isOutOfStock
                     ? "หมดสต็อก (Out of Stock)"
                     : isLowStock
                     ? "สต็อกต่ำกว่าเกณฑ์ (Low Stock - ต้องทำการซื้อ)"
@@ -213,36 +227,70 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
                 <div className="text-xs opacity-90">
                   คงเหลือปัจจุบัน {item.currentBalance.toLocaleString()} {item.unit} / จุดสั่งซื้อ
                   Min Stock {item.minStock.toLocaleString()} {item.unit}
+                  {isCancelled && cancelledInfo?.cancelledBy
+                    ? ` · ยกเลิกโดย ${cancelledInfo.cancelledBy}`
+                    : ""}
                 </div>
               </div>
             </div>
 
-            {onQuickMove && (canReceive || canIssue) && (
-              <div className="flex items-center gap-2">
-                {canReceive && (
-                  <button
-                    onClick={() => {
-                      onClose();
-                      onQuickMove(item, "in");
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer"
-                  >
-                    + รับเข้า
-                  </button>
-                )}
-                {canIssue && (
-                  <button
-                    onClick={() => {
-                      onClose();
-                      onQuickMove(item, "out");
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition cursor-pointer"
-                  >
-                    - จ่ายออก
-                  </button>
-                )}
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {onToggleCancelItem && (
+                <button
+                  type="button"
+                  onClick={() => onToggleCancelItem(item, !isCancelled)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold shadow-sm transition cursor-pointer ${
+                    isCancelled
+                      ? "bg-sky-600 hover:bg-sky-700 text-white"
+                      : "bg-slate-700 hover:bg-slate-800 text-white"
+                  }`}
+                  title={
+                    isCancelled
+                      ? "นำสินค้านี้กลับเข้าสู่ระบบแจ้งเตือนสต็อกและอีเมล"
+                      : "กำหนดเป็นสินค้ายกเลิก เพื่อไม่ให้แสดงในหน้าเตือนสั่งซื้อและอีเมลแจ้งเตือน"
+                  }
+                >
+                  {isCancelled ? (
+                    <>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>เปิดใช้งานอีกครั้ง</span>
+                    </>
+                  ) : (
+                    <>
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>ยกเลิกสินค้า (ไม่แจ้งเตือน)</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {onQuickMove && (canReceive || canIssue) && (
+                <>
+                  {canReceive && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onQuickMove(item, "in");
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer"
+                    >
+                      + รับเข้า
+                    </button>
+                  )}
+                  {canIssue && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onQuickMove(item, "out");
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition cursor-pointer"
+                    >
+                      - จ่ายออก
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
 
           {/* Key Metrics Grid (5 Cards including Avg Monthly Usage) */}

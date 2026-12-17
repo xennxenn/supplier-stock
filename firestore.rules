@@ -61,6 +61,17 @@ service cloud.firestore {
         && data.sentAt is string;
     }
 
+    function isValidCancelledItem(data) {
+      return data.barcode is string
+        && data.barcode.size() > 0 && data.barcode.size() <= 120
+        && data.isCancelled is bool
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 64
+        && (!('name' in data) || (data.name is string && data.name.size() <= 240))
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 240))
+        && (!('cancelledBy' in data) || (data.cancelledBy is string && data.cancelledBy.size() <= 120));
+    }
+
     match /employees/{employeeId} {
       allow read: if true;
       allow create, update: if isValidEmployee(request.resource.data);
@@ -106,6 +117,12 @@ service cloud.firestore {
     match /emailAlertLogs/{logId} {
       allow read: if true;
       allow create, update: if isValidEmailAlertLog(request.resource.data);
+      allow delete: if true;
+    }
+
+    match /cancelledItems/{itemKey} {
+      allow read: if true;
+      allow create, update: if isValidCancelledItem(request.resource.data);
       allow delete: if true;
     }
   }

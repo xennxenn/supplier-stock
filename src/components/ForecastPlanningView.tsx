@@ -64,6 +64,7 @@ interface ForecastPlanningViewProps {
     filterSummary: string,
     bufferPercent: number
   ) => void;
+  cancelledBarcodeSet?: Set<string>;
 }
 
 type ForecastSortField =
@@ -90,6 +91,7 @@ export const ForecastPlanningView: React.FC<ForecastPlanningViewProps> = ({
   onSelectItem,
   onQuickMove,
   onCreatePurchaseOrder,
+  cancelledBarcodeSet,
 }) => {
   const canReceive = hasPermission(currentUser, "receive");
   const canExport = hasPermission(currentUser, "importExport");
@@ -354,9 +356,15 @@ export const ForecastPlanningView: React.FC<ForecastPlanningViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b, "th"));
   }, [items]);
 
-  // Generate Forecast analysis for all items
+  // Generate Forecast analysis for all active (non-cancelled) items
   const forecastItems: ForecastItem[] = useMemo(() => {
-    return items.map((item) => {
+    const activeItems =
+      cancelledBarcodeSet && cancelledBarcodeSet.size > 0
+        ? items.filter(
+            (it) => !cancelledBarcodeSet.has(String(it.barcode || "").trim().toLowerCase())
+          )
+        : items;
+    return activeItems.map((item) => {
       const bKey = String(item.barcode || "").trim().toLowerCase();
       const balance = item.currentBalance ?? 0;
       const minStock = item.minStock ?? 0;
@@ -399,7 +407,7 @@ export const ForecastPlanningView: React.FC<ForecastPlanningViewProps> = ({
         forecastPeriodMonths: forecastHorizon,
       };
     });
-  }, [items, burnRateMap, forecastHorizon, bufferPercent]);
+  }, [items, burnRateMap, forecastHorizon, bufferPercent, cancelledBarcodeSet]);
 
   // Step 1: Filter by search, line, category, supplier (decoupled from orderStatuses & selectedRisk)
   const baseFilteredItems = useMemo(() => {
